@@ -1,0 +1,27 @@
+[Unit]
+Description=KernelShield eBPF Security Observability & Enforcement Agent
+Documentation=https://github.com/salih/kernel-shield
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+EnvironmentFile=/etc/kernelshield/kernelshield.env
+ExecStart=/usr/local/bin/kernelshield-agent -mode ${KS_MODE} -api-addr ${KS_API_ADDR} -mem-limit-mb ${KS_MEM_LIMIT_MB}
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGINT
+TimeoutStopSec=15s
+
+# Required for loading eBPF maps and ring buffers under systemd
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kernelshield
+
+[Install]
+WantedBy=multi-user.target
