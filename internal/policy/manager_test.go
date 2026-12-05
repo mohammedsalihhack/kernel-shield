@@ -84,3 +84,15 @@ func TestQuarantineAndRollbackLifecycle(t *testing.T) {
 		t.Fatalf("expected rollback to clear quarantine, count=%d err=%v", pm.QuarantinedCount(), err)
 	}
 }
+
+func TestProtectPathRejectsRelativeAndNUL(t *testing.T) {
+	m, _ := NewManager(nil)
+	for _, p := range []string{"relative/dir", "../etc", "", "/tmp/x\x00y"} {
+		if err := m.ValidatePolicy(Policy{PolicyID: "t", Module: "filesystem", Mode: ModeEnforce, Scope: p}); err == nil {
+			t.Errorf("path %q must be rejected", p)
+		}
+	}
+	if err := m.ValidatePolicy(Policy{PolicyID: "t", Module: "filesystem", Mode: ModeEnforce, Scope: "/tmp/ks_protected"}); err != nil {
+		t.Errorf("valid path rejected: %v", err)
+	}
+}

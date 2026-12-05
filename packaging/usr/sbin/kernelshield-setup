@@ -1,0 +1,66 @@
+#!/bin/bash
+# Idempotent PostgreSQL provisioning for KernelShield. Safe to re-run.
+set -u
+ENV_FILE=/etc/kernelshield/kernelshield.env
+MIGDIR=/usr/share/kernelshield/migrations
+DB=kernelshield; ROLE=kernelshield_app
+cd /
+[ "$(id -u)" -eq 0 ] || { echo "Run as root: sudo kernelshield-setup" >&2; exit 1; }
+fail() { echo "[kernelshield-setup] ERROR: $*" >&2; exit 1; }
+pg()   { runuser -u postgres -- psql -X -qtA -v ON_ERROR_STOP=1 "$@"; }
+
+command -v psql >/dev/null 2>&1 || fail "PostgreSQL client not installed. Install:  sudo apt install postgresql   then re-run: sudo kernelshield-setup"
+if [ -d /run/systemd/system ]; then
+    systemctl is-active --quiet postgresql || fail "PostgreSQL is installed but not running. Start it:  sudo systemctl enable --now postgresql   then re-run: sudo kernelshield-setup"
+fi
+pg -c 'SELECT 1' >/dev/null 2>&1 || fail "Cannot connect to PostgreSQL as 'postgres'. Check: sudo -u postgres psql -c 'select 1'"
+[ -f "$ENV_FILE" ] || fail "$ENV_FILE missing (reinstall the package)."
+
+# 1) role (+ rotate the legacy built-in dev password / create random one)
+CUR_DSN="$(grep '^KS_DB_DSN=' "$ENV_FILE" | head -n1 | cut -d= -f2-)"
+ROLE_EXISTS="$(pg -c "SELECT 1 FROM pg_roles WHERE rolname='$ROLE'")"
+if [ -z "$ROLE_EXISTS" ] || [ -z "$CUR_DSN" ] || printf '%s' "$CUR_DSN" | grep -q 'ks_local_dev_pass'; then
+    PW="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    [ -n "$ROLE_EXISTS" ] || pg -c "CREATE ROLE $ROLE LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE" || fail "role creation failed"
+    pg <<SQL || fail "setting role password failed"
+\set pw '$PW'
+ALTER ROLE $ROLE WITH LOGIN PASSWORD :'pw';
+SQL
+    NEW_DSN="postgres://$ROLE:$PW@127.0.0.1:5432/$DB?sslmode=disable"
+    grep -v '^KS_DB_DSN=' "$ENV_FILE" > "$ENV_FILE.new"
+    echo "KS_DB_DSN=$NEW_DSN" >> "$ENV_FILE.new"
+    chmod 0600 "$ENV_FILE.new"; mv "$ENV_FILE.new" "$ENV_FILE"
+    echo "[kernelshield-setup] database password generated and stored in $ENV_FILE (0600)."
+    ROTATED=1
+fi
+
+# 2) database
+[ -n "$(pg -c "SELECT 1 FROM pg_database WHERE datname='$DB'")" ] || pg -c "CREATE DATABASE $DB OWNER postgres" || fail "database creation failed"
+pg -c "REVOKE ALL ON DATABASE $DB FROM PUBLIC; GRANT CONNECT ON DATABASE $DB TO $ROLE;" || fail "grant connect failed"
+
+# 3) versioned migrations
+pg -d $DB -c "CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())" || fail "schema_migrations failed"
+for f in $(ls "$MIGDIR"/*.sql | sort); do
+    v="$(basename "$f" .sql)"
+    if [ -z "$(pg -d $DB -c "SELECT 1 FROM schema_migrations WHERE version='$v'")" ]; then
+        echo "[kernelshield-setup] applying migration $v"
+        pg -d $DB -1 -f "$f" >/dev/null || fail "migration $v failed (nothing was partially applied)"
+        pg -d $DB -c "INSERT INTO schema_migrations(version) VALUES ('$v')" >/dev/null || fail "recording $v failed"
+    fi
+done
+
+# 4) least-privilege grants: audit trail is append-only for the app role
+pg -d $DB <<SQL || fail "applying grants failed"
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM $ROLE;
+GRANT USAGE ON SCHEMA public TO $ROLE;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO $ROLE;
+REVOKE UPDATE, DELETE, TRUNCATE ON audit_logs FROM $ROLE;
+REVOKE ALL ON schema_migrations FROM $ROLE;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO $ROLE;
+SQL
+
+echo "[kernelshield-setup] OK - database '$DB' ready."
+if [ -n "${ROTATED:-}" ] && [ -d /run/systemd/system ] && systemctl is-active --quiet kernelshield; then
+    systemctl restart kernelshield && echo "[kernelshield-setup] agent restarted with new credentials."
+fi
+exit 0

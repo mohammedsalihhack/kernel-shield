@@ -122,6 +122,7 @@ func sendViaDBusNotifySend(ctx context.Context, target SessionTarget, urgency, t
 			"-u", urgency,
 			"-a", "KernelShield",
 			"-i", iconName,
+			"--",
 			title,
 			body,
 		)
@@ -132,6 +133,7 @@ func sendViaDBusNotifySend(ctx context.Context, target SessionTarget, urgency, t
 			"-u", urgency,
 			"-a", "KernelShield",
 			"-i", iconName,
+			"--",
 			title,
 			body,
 		)
@@ -176,7 +178,37 @@ func (n *Notifier) NotifyEnforcement(key, title, body string) {
 	n.dispatchAsync("critical", title, body)
 }
 
+// sanitizeText makes attacker-influenced strings (process names, paths) safe for a popup:
+// control characters removed, markup escaped, length bounded.
+func sanitizeText(in string, max int) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range in {
+		if n >= max {
+			b.WriteString("…")
+			break
+		}
+		switch {
+		case r == '\n':
+			b.WriteRune('\n')
+		case r < 0x20 || r == 0x7f:
+			continue
+		case r == '<':
+			b.WriteString("&lt;")
+		case r == '>':
+			b.WriteString("&gt;")
+		case r == '&':
+			b.WriteString("&amp;")
+		default:
+			b.WriteRune(r)
+		}
+		n++
+	}
+	return b.String()
+}
+
 func (n *Notifier) dispatchAsync(urgency, title, body string) {
+	title, body = sanitizeText(title, 120), sanitizeText(body, 400)
 	go func() {
 		target, ok := n.discoverFunc(n.explicitUser)
 		if !ok {

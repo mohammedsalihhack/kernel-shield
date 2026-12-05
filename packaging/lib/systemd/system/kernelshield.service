@@ -1,0 +1,41 @@
+[Unit]
+Description=KernelShield eBPF Security Observability & Enforcement Agent
+Documentation=file:///usr/share/doc/kernelshield/README.Debian
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+Group=root
+EnvironmentFile=/etc/kernelshield/kernelshield.env
+ExecStart=/usr/bin/kernelshield-agent -mode ${KS_MODE} -api-addr ${KS_API_ADDR} -xdp-iface ${KS_XDP_IFACE} -xdp-pps ${KS_XDP_PPS} -mem-limit-mb ${KS_MEM_LIMIT_MB} -cpu-limit-pct ${KS_CPU_LIMIT_PCT} -desktop-notify=${KS_DESKTOP_NOTIFY}
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGINT
+TimeoutStopSec=15s
+
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+UMask=0077
+
+# Safe hardening subset (does not hide /tmp or /home: the agent must see them).
+# A stricter capability set is in /usr/share/doc/kernelshield/examples/hardening.conf
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run
+ProtectKernelModules=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kernelshield
+
+[Install]
+WantedBy=multi-user.target

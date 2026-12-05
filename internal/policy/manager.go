@@ -109,6 +109,9 @@ func (m *Manager) ValidatePolicy(p Policy) error {
 		return err
 	}
 	if p.Module == "filesystem" {
+		if !filepath.IsAbs(p.Scope) || strings.ContainsRune(p.Scope, 0) {
+			return fmt.Errorf("protected path must be an absolute path without NUL bytes")
+		}
 		clean := filepath.Clean(p.Scope)
 		if clean == "/" || clean == "/etc" || clean == "/home" {
 			return fmt.Errorf("refusing overly broad protected scope %q", clean)

@@ -1,0 +1,15 @@
+#!/bin/bash
+# Retention: deletes old events and CLOSED alerts. audit_logs are never deleted.
+set -u
+cd /
+ENV_FILE=/etc/kernelshield/kernelshield.env
+EV=14; AL=90
+[ -f "$ENV_FILE" ] && { v=$(grep '^KS_RETAIN_EVENT_DAYS=' "$ENV_FILE" | cut -d= -f2); [ -n "$v" ] && EV=$v
+                        v=$(grep '^KS_RETAIN_ALERT_DAYS=' "$ENV_FILE" | cut -d= -f2); [ -n "$v" ] && AL=$v; }
+case "$EV$AL" in *[!0-9]*|"") echo "invalid retention values" >&2; exit 1;; esac
+[ "$EV" -ge 1 ] && [ "$AL" -ge 1 ] || { echo "retention must be >= 1 day" >&2; exit 1; }
+runuser -u postgres -- psql -X -qtA -v ON_ERROR_STOP=1 -d kernelshield <<SQL
+DELETE FROM events WHERE occurred_at < now() - make_interval(days => $EV);
+DELETE FROM alerts WHERE status <> 'open' AND created_at < now() - make_interval(days => $AL);
+SQL
+echo "[kernelshield-prune] done (events > ${EV}d, closed alerts > ${AL}d)."

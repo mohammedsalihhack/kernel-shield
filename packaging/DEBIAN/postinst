@@ -1,0 +1,75 @@
+#!/bin/bash
+set -e
+
+ENV_DIR=/etc/kernelshield
+ENV_FILE=$ENV_DIR/kernelshield.env
+
+add_key() {   # add_key NAME VALUE  (only if missing; keeps admin edits on upgrade)
+    grep -q "^$1=" "$ENV_FILE" || echo "$1=$2" >> "$ENV_FILE"
+}
+
+case "$1" in
+configure)
+    PKG_VER="$(dpkg-query -W -f='${Version}' kernelshield 2>/dev/null || echo unknown)"
+
+    install -d -m 0700 -o root -g root "$ENV_DIR"
+    if [ ! -f "$ENV_FILE" ]; then
+        umask 077
+        TOKEN="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        cat > "$ENV_FILE" <<ENVEOF
+KS_MODE=observe
+KS_API_ADDR=127.0.0.1:8080
+# XDP is OFF by default (interface name below does not exist -> agent skips XDP).
+# To enable on a real NIC: run 'sudo kernelshield-doctor', read the XDP section first.
+KS_XDP_IFACE=ks-xdp-off
+KS_XDP_PPS=25
+KS_MEM_LIMIT_MB=400
+KS_CPU_LIMIT_PCT=90
+KS_DESKTOP_NOTIFY=true
+KS_RETAIN_EVENT_DAYS=14
+KS_RETAIN_ALERT_DAYS=90
+KS_API_TOKEN=${TOKEN}
+ENVEOF
+    fi
+    # Upgrades from 1.0.0: add keys that did not exist, drop the demo veth setup.
+    add_key KS_XDP_PPS 25
+    add_key KS_CPU_LIMIT_PCT 90
+    add_key KS_DESKTOP_NOTIFY true
+    add_key KS_RETAIN_EVENT_DAYS 14
+    add_key KS_RETAIN_ALERT_DAYS 90
+    if [ -n "${2:-}" ] && dpkg --compare-versions "$2" lt 1.0.1; then
+        sed -i 's/^KS_XDP_IFACE=ks-xdp0$/KS_XDP_IFACE=ks-xdp-off/' "$ENV_FILE"
+        ip link del ks-xdp0 >/dev/null 2>&1 || true
+    fi
+    chown root:root "$ENV_FILE"; chmod 0600 "$ENV_FILE"
+
+    # Database provisioning is idempotent and re-runnable. It never aborts the install,
+    # but it is NEVER silent: failures are printed.
+    if ! /usr/sbin/kernelshield-setup; then
+        echo "[KernelShield] WARNING: database setup incomplete -> running in memory-only mode." >&2
+        echo "[KernelShield] Fix the problem shown above, then run: sudo kernelshield-setup" >&2
+    fi
+
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q /usr/share/applications || true
+    command -v gtk-update-icon-cache  >/dev/null 2>&1 && gtk-update-icon-cache -q -f /usr/share/icons/hicolor || true
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl enable kernelshield.service kernelshield-prune.timer >/dev/null 2>&1 || true
+        systemctl restart kernelshield.service || echo "[KernelShield] WARNING: service failed to start. Run: sudo kernelshield-doctor ; journalctl -u kernelshield -e" >&2
+        systemctl start kernelshield-prune.timer >/dev/null 2>&1 || true
+    fi
+
+    cat <<MSG
+==================================================================
+ KernelShield ${PKG_VER} installed (mode: observe - nothing is blocked)
+ 1. Check system support : sudo kernelshield-doctor
+ 2. Open console         : http://127.0.0.1:8080/
+ 3. Get API token (admin): sudo kernelshield-token
+ Docs & limitations      : /usr/share/doc/kernelshield/README.Debian
+==================================================================
+MSG
+    ;;
+abort-upgrade|abort-remove|abort-deconfigure) ;;
+esac
+exit 0

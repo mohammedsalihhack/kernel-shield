@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=KernelShield SOC Console
+GenericName=eBPF Endpoint Detection & Response
+Comment=Open KernelShield eBPF Security & EDR Web Dashboard
+Exec=xdg-open http://127.0.0.1:8080/
+Icon=kernelshield
+Terminal=false
+Categories=System;Security;Monitor;
+Keywords=ebpf;security;edr;firewall;kernel;
+StartupNotify=true

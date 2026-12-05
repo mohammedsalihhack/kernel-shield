@@ -1,0 +1,56 @@
+#!/bin/bash
+# Read-only preflight. Tells you what works, what is degraded, and the exact fix.
+ENV_FILE=/etc/kernelshield/kernelshield.env
+OK=0; WARN=0; BAD=0
+ok()   { printf '  \033[32m[ OK ]\033[0m %s\n' "$*"; OK=$((OK+1)); }
+warn() { printf '  \033[33m[WARN]\033[0m %s\n' "$*"; WARN=$((WARN+1)); }
+bad()  { printf '  \033[31m[FAIL]\033[0m %s\n' "$*"; BAD=$((BAD+1)); }
+hint() { printf '         -> %s\n' "$*"; }
+get()  { [ -r "$ENV_FILE" ] && grep "^$1=" "$ENV_FILE" | head -n1 | cut -d= -f2-; }
+
+echo "KernelShield doctor  (run with sudo for full results)"
+echo; echo "Kernel"
+KV="$(uname -r)"; KMIN="$(printf '%s\n5.8\n%s\n' "${KV%%-*}" "${KV%%-*}" | sort -V | head -n1)"
+[ "$KMIN" = "5.8" ] && ok "kernel $KV (>= 5.8, BPF ring buffer available)" || bad "kernel $KV is older than 5.8 (ring buffer unsupported)"
+[ -e /sys/kernel/btf/vmlinux ] && ok "BTF present (CO-RE works)" || { bad "BTF missing: /sys/kernel/btf/vmlinux"; hint "use a stock Ubuntu 24.04 kernel with CONFIG_DEBUG_INFO_BTF=y"; }
+if [ -r /sys/kernel/security/lsm ]; then
+    L="$(cat /sys/kernel/security/lsm)"
+    case ",$L," in *,bpf,*) ok "BPF LSM active -> synchronous blocking available";;
+      *) warn "BPF LSM NOT active (active: $L). Monitoring works, kernel-level BLOCKING will not."
+         hint "edit /etc/default/grub:  GRUB_CMDLINE_LINUX=\"lsm=$L,bpf\"  then: sudo update-grub && sudo reboot";; esac
+else warn "cannot read /sys/kernel/security/lsm (mount securityfs / run as root)"; fi
+[ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" = "cgroup2fs" ] && ok "cgroup v2" || warn "cgroup v2 not detected (CrashGuard cgroup features limited)"
+[ -e /proc/pressure/memory ] && ok "PSI available" || warn "PSI unavailable (boot with psi=1)"
+if [ -r /sys/kernel/security/lockdown ]; then
+    LD="$(cat /sys/kernel/security/lockdown)"; case "$LD" in *"[none]"*) ok "lockdown: none";; *) warn "lockdown active: $LD (can restrict some BPF features)"; hint "Secure Boot normally enables it; test in your VM first";; esac
+fi
+
+echo; echo "Database"
+if ! command -v psql >/dev/null 2>&1; then warn "PostgreSQL not installed -> memory-only mode (events lost on restart)"; hint "sudo apt install postgresql && sudo kernelshield-setup"
+elif ! { systemctl is-active --quiet postgresql 2>/dev/null || pg_isready -q 2>/dev/null; }; then warn "PostgreSQL not running"; hint "sudo systemctl enable --now postgresql && sudo kernelshield-setup"
+else
+    DSN="$(get KS_DB_DSN)"
+    if [ -z "$DSN" ]; then warn "no KS_DB_DSN in env file (or not root)"; hint "sudo kernelshield-setup"
+    elif printf '%s' "$DSN" | grep -q ks_local_dev_pass; then bad "legacy default DB password in use"; hint "sudo kernelshield-setup  (rotates it)"
+    elif psql "$DSN" -qtAc 'select 1' >/dev/null 2>&1; then ok "database login works"
+    else bad "cannot log in with configured DSN"; hint "sudo kernelshield-setup"; fi
+fi
+
+echo; echo "Service & security posture"
+systemctl is-active --quiet kernelshield 2>/dev/null && ok "service running" || bad "service not running -> journalctl -u kernelshield -e"
+[ -r "$ENV_FILE" ] && { [ "$(stat -c %a "$ENV_FILE")" = "600" ] && ok "env file permissions 0600" || bad "env file permissions not 0600"; }
+M="$(get KS_MODE)"; [ "$M" = "enforce" ] && warn "mode=enforce: run observe for a few days first; CrashGuard can SIGSTOP big apps (browser/IDE)" || ok "mode=${M:-unknown} (non-blocking)"
+A="$(get KS_API_ADDR)"; case "$A" in 127.0.0.1:*|localhost:*) ok "API bound to loopback ($A)";; "") :;; *) bad "API exposed on $A - no TLS; keep it on loopback or use a TLS reverse proxy (and set KS_ALLOWED_HOSTS)";; esac
+[ "$(get KS_MEM_LIMIT_MB)" -lt 1000 ] 2>/dev/null && warn "CrashGuard RSS limit $(get KS_MEM_LIMIT_MB) MB is low for desktops (browsers exceed it) - raise before using enforce"
+
+echo; echo "XDP"
+IF="$(get KS_XDP_IFACE)"; DEF="$(ip -o route show default 2>/dev/null | awk '{print $5; exit}')"
+if [ -z "$IF" ] || ! ip link show "$IF" >/dev/null 2>&1; then
+    ok "XDP disabled (interface '${IF:-none}' absent) - safe default"
+    [ -n "$DEF" ] && hint "to enable on your real NIC: set KS_XDP_IFACE=$DEF AND raise KS_XDP_PPS (default 25 pps/source IP would drop normal traffic), test in a VM snapshot"
+else
+    [ "$IF" = "$DEF" ] && warn "XDP attached to your default NIC ($IF) with limit $(get KS_XDP_PPS) pps per source IP - verify this cannot cut your own SSH/browsing"
+    command -v ethtool >/dev/null && hint "driver: $(ethtool -i "$IF" 2>/dev/null | awk '/driver/{print $2}') (virtio/vmxnet3/e1000 in VirtualBox -> generic XDP mode)"
+fi
+echo; printf 'Summary: %d ok, %d warnings, %d failures\n' $OK $WARN $BAD
+exit $BAD

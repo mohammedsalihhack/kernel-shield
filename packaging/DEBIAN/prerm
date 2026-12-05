@@ -1,0 +1,10 @@
+#!/bin/bash
+set -e
+case "$1" in
+remove|deconfigure)
+    if [ -d /run/systemd/system ]; then
+        systemctl stop kernelshield-prune.timer kernelshield.service >/dev/null 2>&1 || true
+        systemctl disable kernelshield-prune.timer kernelshield.service >/dev/null 2>&1 || true
+    fi ;;
+esac
+exit 0

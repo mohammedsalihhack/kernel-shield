@@ -1,0 +1,9 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: kernelshield
+Upstream-Contact: Mohammed Salih <salih@kernelshield.local>
+
+Files: *
+Copyright: 2026 Mohammed Salih
+License: Proprietary
+ All rights reserved. Replace this stanza with your chosen licence (MIT/Apache-2.0/GPL-2.0)
+ before public distribution. NOTE: eBPF programs using GPL-only helpers must be GPL-compatible.

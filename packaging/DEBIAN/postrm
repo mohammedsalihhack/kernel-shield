@@ -1,0 +1,10 @@
+#!/bin/bash
+set -e
+[ -d /run/systemd/system ] && systemctl daemon-reload >/dev/null 2>&1 || true
+if [ "$1" = "purge" ]; then
+    rm -rf /etc/kernelshield /run/kernelshield.token
+    ip link del ks-xdp0 >/dev/null 2>&1 || true
+    echo "[KernelShield] Config removed. The PostgreSQL database 'kernelshield' and role 'kernelshield_app' were KEPT (your audit data)." >&2
+    echo "[KernelShield] To delete them: sudo -u postgres dropdb kernelshield && sudo -u postgres dropuser kernelshield_app" >&2
+fi
+exit 0
