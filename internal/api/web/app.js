@@ -51,7 +51,12 @@
 
         const fetchAll = useCallback(async () => {
           try {
-            const ah = tokenRef.current.trim() ? { Authorization: "Bearer " + tokenRef.current.trim() } : {};
+            if (!tokenRef.current.trim()) {
+              // No token yet: do not hammer the API with requests that can only return 401.
+              setAuthNeeded(true);
+              return;
+            }
+            const ah = { Authorization: "Bearer " + tokenRef.current.trim() };
             const [ovRes, alRes, evRes, auRes] = await Promise.all([
               fetch("/api/v1/overview", { headers: ah }),
               fetch("/api/v1/alerts", { headers: ah }),
