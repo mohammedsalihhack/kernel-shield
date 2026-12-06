@@ -233,6 +233,18 @@ func (d *FSDetector) checkBurstAndSpread(ev schema.SecurityEvent, path string) [
 		corroboration = fmt.Sprintf("%d renames/deletes in the same window", destructive)
 	}
 
+	// cp/rm/tar/git/package managers legitimately touch many files: keep the alert, drop to low.
+	exe := ev.ProcessName
+	if d.ProcExe != nil {
+		if x := d.ProcExe(ev.PID); x != "" {
+			exe = x
+		}
+	}
+	if IsBulkFileTool(exe) {
+		severity = "low"
+		corroboration = "known bulk file utility"
+	}
+
 	var out []schema.Alert
 
 	if nFiles >= d.burstThreshold {

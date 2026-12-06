@@ -115,3 +115,26 @@ func TestAlertDeduplication(t *testing.T) {
 		t.Fatalf("expected duplicate alert within 5s to be suppressed, got %+v", second)
 	}
 }
+
+func TestDropperChainDowngradedForBuildToolsOnly(t *testing.T) {
+	run := func(parent string) string {
+		e := NewCorrelationEngine()
+		now := time.Now().UTC()
+		exe := "/tmp/go-build9/b1/x.test"
+		e.ProcessEvent(schema.SecurityEvent{Module: "filesystem", EventType: "fs_open_write", PID: 9, UID: 1000,
+			ProcessName: "link", Timestamp: now, Attributes: map[string]string{"path": exe}})
+		for _, a := range e.ProcessEvent(schema.SecurityEvent{Module: "process", EventType: "process_exec", PID: 10, UID: 1000,
+			ProcessName: "x.test", ParentName: parent, Executable: exe, Timestamp: now.Add(300 * time.Millisecond)}) {
+			if a.RuleID == "CORR-002" {
+				return a.Severity
+			}
+		}
+		return ""
+	}
+	if got := run("go"); got != "low" {
+		t.Errorf("go test chain = %q, want low", got)
+	}
+	if got := run("python3"); got != "critical" {
+		t.Errorf("python3 dropper chain = %q, want critical", got)
+	}
+}

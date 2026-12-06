@@ -79,3 +79,26 @@ func TestSudoSeverityDependsOnParent(t *testing.T) {
 		t.Errorf("sudo spawned by python3 = %q, want medium", got)
 	}
 }
+
+func TestTempExecFromBuildToolIsLowButShellIsHigh(t *testing.T) {
+	det := NewProcessDetector()
+	sev := func(parent string, uid uint32) string {
+		ev := schema.SecurityEvent{Module: "process", EventType: "process_exec", PID: 77, UID: uid,
+			ProcessName: "api.test", ParentName: parent, Executable: "/tmp/go-build1/b293/api.test", Timestamp: time.Now().UTC()}
+		for _, a := range det.Evaluate(ev) {
+			if a.RuleID == "PROC-002" {
+				return a.Severity
+			}
+		}
+		return ""
+	}
+	if got := sev("go", 1000); got != "low" {
+		t.Errorf("go test binary = %q, want low", got)
+	}
+	if got := sev("bash", 1000); got != "high" {
+		t.Errorf("tmp exec from bash = %q, want high", got)
+	}
+	if got := sev("go", 0); got != "high" {
+		t.Errorf("tmp exec by root even with build parent = %q, want high", got)
+	}
+}

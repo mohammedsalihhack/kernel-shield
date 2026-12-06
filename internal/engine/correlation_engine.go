@@ -313,12 +313,16 @@ func (e *CorrelationEngine) correlate(ev schema.SecurityEvent, baseAlerts []sche
 	} else if ev.Module == "process" && ev.EventType == "process_exec" && isTempPath(ev.Executable) {
 		if writtenAt, ok := e.tempWrittenFiles[ev.Executable]; ok && now.Sub(writtenAt) <= e.corrWindow {
 			delete(e.tempWrittenFiles, ev.Executable)
+			sev, score, note := "critical", 95, ""
+			if ev.UID >= 1000 && detector.IsBuildToolchain(ev.ParentName) {
+				sev, score, note = "low", 20, fmt.Sprintf(" [build tool %q: downgraded]", ev.ParentName)
+			}
 			out = append(out, schema.Alert{
 				RuleID:      "CORR-002",
 				RuleName:    "Dropper Write-Then-Execute Chain",
-				Severity:    "critical",
-				RiskScore:   95,
-				Description: fmt.Sprintf("Temporary payload %q was written and executed within %s by PID=%d (%s)", ev.Executable, now.Sub(writtenAt).Round(time.Millisecond), ev.PID, ev.ProcessName),
+				Severity:    sev,
+				RiskScore:   score,
+				Description: fmt.Sprintf("Temporary payload %q was written and executed within %s by PID=%d (%s)%s", ev.Executable, now.Sub(writtenAt).Round(time.Millisecond), ev.PID, ev.ProcessName, note),
 				Event:       ev,
 			})
 		}

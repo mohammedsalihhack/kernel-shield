@@ -166,3 +166,26 @@ func TestAlertShowsExecutableNotJustThreadName(t *testing.T) {
 		t.Fatalf("description should name the exe and the thread, got %q", desc)
 	}
 }
+
+func TestBulkToolsAreLowUnknownProcessesAreMedium(t *testing.T) {
+	sevFor := func(name string) string {
+		det := NewFSDetector()
+		det.ProcExe = func(uint32) string { return "" }
+		base := time.Now().UTC()
+		out := ""
+		for i := 0; i < 16; i++ {
+			for _, a := range det.Evaluate(writeEv(5000, name, fmt.Sprintf("/home/u/proj/build/f%d.txt", i), base)) {
+				if a.RuleID == "FS-003" {
+					out = a.Severity
+				}
+			}
+		}
+		return out
+	}
+	if got := sevFor("cp"); got != "low" {
+		t.Errorf("cp = %q, want low", got)
+	}
+	if got := sevFor("totally_unknown"); got != "medium" {
+		t.Errorf("unknown = %q, want medium", got)
+	}
+}

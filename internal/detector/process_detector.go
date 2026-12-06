@@ -76,11 +76,15 @@ func (d *ProcessDetector) Evaluate(ev schema.SecurityEvent) []schema.Alert {
 	if strings.HasPrefix(ev.Executable, "/tmp/") ||
 		strings.HasPrefix(ev.Executable, "/dev/shm/") ||
 		strings.HasPrefix(ev.Executable, "/var/tmp/") {
+		sev, note := "high", ""
+		if ev.UID >= 1000 && IsBuildToolchain(ev.ParentName) {
+			sev, note = "low", fmt.Sprintf(" (spawned by build tool %q)", ev.ParentName)
+		}
 		alerts = append(alerts, schema.Alert{
 			RuleID:      "PROC-002",
 			RuleName:    "Execution From Temporary Directory",
-			Severity:    "high",
-			Description: fmt.Sprintf("Process %q (PID=%d, UID=%d) executed binary from temp path %q", ev.ProcessName, ev.PID, ev.UID, ev.Executable),
+			Severity:    sev,
+			Description: fmt.Sprintf("Process %q (PID=%d, UID=%d) executed binary from temp path %q%s", ev.ProcessName, ev.PID, ev.UID, ev.Executable, note),
 			Event:       ev,
 		})
 	}
