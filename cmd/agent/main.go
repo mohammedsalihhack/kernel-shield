@@ -199,6 +199,7 @@ func main() {
 	xdpBlockICMP := flag.Bool("xdp-block-icmp", false, "Filter ICMP protocol packets via XDP")
 	memLimitMB := flag.Uint64("mem-limit-mb", 400, "CrashGuard per-process RSS memory threshold in MB")
 	cpuLimitPct := flag.Float64("cpu-limit-pct", 90.0, "CrashGuard per-process CPU spike threshold in percent")
+	logEvents := flag.Bool("log-events", false, "print every event to stdout/journal (very verbose; alerts and stats are always printed)")
 	guardSustain := flag.Int("crashguard-sustain", 5, "CrashGuard: consecutive 1s samples above a limit before acting")
 	guardAllow := flag.String("crashguard-allow", "", "CrashGuard: extra comma-separated process names that are never frozen")
 	desktopNotify := flag.Bool("desktop-notify", true, "Send Linux desktop popup notifications on high/critical alerts")
@@ -569,8 +570,11 @@ func main() {
 				}
 			}
 
-			fmt.Printf("%-11s %-18s %-7d %-5d %-15s %s\n",
-				ev.Module, ev.EventType, ev.PID, ev.UID, ev.ProcessName, detail)
+			// Enforcement-related events are always logged; the firehose of process/fs/net events is opt-in.
+			if *logEvents || ev.Module == "lsm" || ev.Module == "xdp" || ev.Module == "crashguard" {
+				fmt.Printf("%-11s %-18s %-7d %-5d %-15s %s\n",
+					ev.Module, ev.EventType, ev.PID, ev.UID, ev.ProcessName, detail)
+			}
 
 		case <-flushTicker.C:
 			flushBatch()

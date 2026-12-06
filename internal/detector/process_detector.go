@@ -87,10 +87,16 @@ func (d *ProcessDetector) Evaluate(ev schema.SecurityEvent) []schema.Alert {
 
 	// Rule 3: Privilege escalation tool invoked by non-root user
 	if d.privEscBinaries[ev.ProcessName] && ev.UID != 0 {
+		// A human typing sudo in a shell is routine (low). sudo/su/pkexec started by anything else
+		// (a script interpreter, a server, a GUI app, cron) deserves attention (medium).
+		sev := "medium"
+		if ev.UID >= 1000 && d.shells[ev.ParentName] {
+			sev = "low"
+		}
 		alerts = append(alerts, schema.Alert{
 			RuleID:      "PROC-003",
 			RuleName:    "Privilege Escalation Utility Executed",
-			Severity:    "medium",
+			Severity:    sev,
 			Description: fmt.Sprintf("Non-root UID=%d executed %q (PID=%d, Parent=%q)", ev.UID, ev.ProcessName, ev.PID, ev.ParentName),
 			Event:       ev,
 		})

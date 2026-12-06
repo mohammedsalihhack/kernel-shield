@@ -6,7 +6,11 @@ ok()   { printf '  \033[32m[ OK ]\033[0m %s\n' "$*"; OK=$((OK+1)); }
 warn() { printf '  \033[33m[WARN]\033[0m %s\n' "$*"; WARN=$((WARN+1)); }
 bad()  { printf '  \033[31m[FAIL]\033[0m %s\n' "$*"; BAD=$((BAD+1)); }
 hint() { printf '         -> %s\n' "$*"; }
-get()  { [ -r "$ENV_FILE" ] && grep "^$1=" "$ENV_FILE" | head -n1 | cut -d= -f2-; }
+declare -A ENVKV
+if [ -r "$ENV_FILE" ]; then   # read once with shell builtins (no grep|head|cut process storm)
+    while IFS='=' read -r k v; do [[ "$k" == KS_* ]] && ENVKV[$k]="$v"; done < "$ENV_FILE"
+fi
+get()  { printf '%s' "${ENVKV[$1]:-}"; }
 
 echo "KernelShield doctor  (run with sudo for full results)"
 echo; echo "Kernel"

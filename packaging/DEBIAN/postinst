@@ -26,6 +26,7 @@ KS_XDP_PPS=25
 KS_MEM_LIMIT_MB=400
 KS_CPU_LIMIT_PCT=90
 KS_DESKTOP_NOTIFY=true
+KS_LOG_EVENTS=false
 KS_RETAIN_EVENT_DAYS=14
 KS_RETAIN_ALERT_DAYS=90
 KS_API_TOKEN=${TOKEN}
@@ -35,6 +36,7 @@ ENVEOF
     add_key KS_XDP_PPS 25
     add_key KS_CPU_LIMIT_PCT 90
     add_key KS_DESKTOP_NOTIFY true
+    add_key KS_LOG_EVENTS false
     add_key KS_RETAIN_EVENT_DAYS 14
     add_key KS_RETAIN_ALERT_DAYS 90
     if [ -n "${2:-}" ] && dpkg --compare-versions "$2" lt 1.0.1; then

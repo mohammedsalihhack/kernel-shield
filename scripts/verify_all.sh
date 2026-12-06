@@ -200,7 +200,7 @@ sleep 1.5
 
 # 9. Verify Alerts in REST API & PostgreSQL
 info "Verifying generated alerts in REST API and PostgreSQL..."
-ALERTS_JSON=$(curl -fsS "$API_URL/api/v1/alerts")
+ALERTS_JSON=$(curl -fsS -H "Authorization: Bearer $API_TOKEN" "$API_URL/api/v1/alerts")
 
 for RULE in CORR-001 LSM-001 CORR-003 XDP-002 XDP-003 SYS-002; do
     if echo "$ALERTS_JSON" | grep -q "\"rule_id\":\"$RULE\""; then
