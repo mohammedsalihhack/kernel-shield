@@ -4,8 +4,11 @@ set -e
 ENV_DIR=/etc/kernelshield
 ENV_FILE=$ENV_DIR/kernelshield.env
 
-add_key() {   # add_key NAME VALUE  (only if missing; keeps admin edits on upgrade)
-    grep -q "^$1=" "$ENV_FILE" || echo "$1=$2" >> "$ENV_FILE"
+ensure_key() {   # ensure_key NAME DEFAULT : set when the key is missing OR empty; keeps admin values
+    if ! grep -q "^$1=." "$ENV_FILE"; then
+        sed -i "/^$1=\$/d" "$ENV_FILE"
+        echo "$1=$2" >> "$ENV_FILE"
+    fi
 }
 
 case "$1" in
@@ -32,13 +35,18 @@ KS_RETAIN_ALERT_DAYS=90
 KS_API_TOKEN=${TOKEN}
 ENVEOF
     fi
-    # Upgrades from 1.0.0: add keys that did not exist, drop the demo veth setup.
-    add_key KS_XDP_PPS 25
-    add_key KS_CPU_LIMIT_PCT 90
-    add_key KS_DESKTOP_NOTIFY true
-    add_key KS_LOG_EVENTS false
-    add_key KS_RETAIN_EVENT_DAYS 14
-    add_key KS_RETAIN_ALERT_DAYS 90
+    # Every key the unit uses must exist and be non-empty (upgrades from older/hand-made env files).
+    ensure_key KS_MODE observe
+    ensure_key KS_API_ADDR 127.0.0.1:8080
+    ensure_key KS_XDP_IFACE ks-xdp-off
+    ensure_key KS_XDP_PPS 25
+    ensure_key KS_MEM_LIMIT_MB 400
+    ensure_key KS_CPU_LIMIT_PCT 90
+    ensure_key KS_DESKTOP_NOTIFY true
+    ensure_key KS_LOG_EVENTS false
+    ensure_key KS_RETAIN_EVENT_DAYS 14
+    ensure_key KS_RETAIN_ALERT_DAYS 90
+    ensure_key KS_API_TOKEN "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     if [ -n "${2:-}" ] && dpkg --compare-versions "$2" lt 1.0.1; then
         sed -i 's/^KS_XDP_IFACE=ks-xdp0$/KS_XDP_IFACE=ks-xdp-off/' "$ENV_FILE"
         ip link del ks-xdp0 >/dev/null 2>&1 || true
@@ -58,6 +66,7 @@ ENVEOF
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
         systemctl enable kernelshield.service kernelshield-prune.timer >/dev/null 2>&1 || true
+        systemctl reset-failed kernelshield.service >/dev/null 2>&1 || true
         systemctl restart kernelshield.service || echo "[KernelShield] WARNING: service failed to start. Run: sudo kernelshield-doctor ; journalctl -u kernelshield -e" >&2
         systemctl start kernelshield-prune.timer >/dev/null 2>&1 || true
     fi

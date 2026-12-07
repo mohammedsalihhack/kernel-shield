@@ -282,12 +282,12 @@ func main() {
 	}
 	defer lsmCol.Close()
 
-	sandboxDir, err := policy.EnsureDefaultTestSandbox()
-	if err != nil {
-		log.Fatalf("create sandbox dir failed: %v", err)
-	}
-	if err := lsmCol.PolicyMgr.ProtectPath(sandboxDir); err != nil {
-		log.Fatalf("protect sandbox path failed: %v", err)
+	// The demo sandbox (/tmp/ks_protected) is a convenience for the red-team scripts. If it cannot
+	// be created or is suspicious, run without it instead of crash-looping the whole agent.
+	if sandboxDir, serr := policy.EnsureDefaultTestSandbox(); serr != nil {
+		log.Printf("[WARN] demo sandbox disabled: %v", serr)
+	} else if perr := lsmCol.PolicyMgr.ProtectPath(sandboxDir); perr != nil {
+		log.Printf("[WARN] could not protect demo sandbox %s: %v", sandboxDir, perr)
 	}
 	if err := lsmCol.PolicyMgr.BlockExecutableName("ks_blocked_bin"); err != nil {
 		log.Fatalf("register blocked test binary failed: %v", err)
