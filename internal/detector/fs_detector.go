@@ -2,9 +2,7 @@ package detector
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,14 +54,8 @@ func NewFSDetector() *FSDetector {
 			"systemd-journal": true, "go": true, "clang": true,
 			"Cache2 I/O": true, "postgres": true,
 		},
-		dataRoots: []string{"/home/", "/root/", "/srv/", "/mnt/", "/media/", "/tmp/ks_"},
-		ProcExe: func(pid uint32) string {
-			p, err := os.Readlink("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/exe")
-			if err != nil {
-				return ""
-			}
-			return filepath.Base(strings.TrimSuffix(p, " (deleted)"))
-		},
+		dataRoots:       []string{"/home/", "/root/", "/srv/", "/mnt/", "/media/", "/tmp/ks_"},
+		ProcExe:         defaultProcExe,
 		window:          5 * time.Second,
 		burstThreshold:  15,
 		dirSpreadThresh: 3,
@@ -103,14 +95,7 @@ func (d *FSDetector) isUserData(path string) bool {
 }
 
 // procLabel returns `"thread" [exe]` when the kernel thread name differs from the executable.
-func (d *FSDetector) procLabel(ev schema.SecurityEvent) string {
-	if d.ProcExe != nil {
-		if exe := d.ProcExe(ev.PID); exe != "" && exe != ev.ProcessName {
-			return fmt.Sprintf("%q [exe=%s]", ev.ProcessName, exe)
-		}
-	}
-	return fmt.Sprintf("%q", ev.ProcessName)
-}
+func (d *FSDetector) procLabel(ev schema.SecurityEvent) string { return labelFor(d.ProcExe, ev) }
 
 func (d *FSDetector) IsAllowlistedProcess(name string) bool {
 	return d.allowlistedProcs[name]

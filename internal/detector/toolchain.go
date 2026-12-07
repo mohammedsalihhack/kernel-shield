@@ -1,5 +1,34 @@
 package detector
 
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/salih/kernel-shield/internal/schema"
+)
+
+// defaultProcExe resolves /proc/<pid>/exe to its base name ("" if unreadable).
+func defaultProcExe(pid uint32) string {
+	p, err := os.Readlink("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/exe")
+	if err != nil {
+		return ""
+	}
+	return filepath.Base(strings.TrimSuffix(p, " (deleted)"))
+}
+
+// labelFor returns `"thread" [exe=name]` when the kernel thread name differs from the executable.
+func labelFor(exeOf func(uint32) string, ev schema.SecurityEvent) string {
+	if exeOf != nil {
+		if exe := exeOf(ev.PID); exe != "" && exe != ev.ProcessName {
+			return fmt.Sprintf("%q [exe=%s]", ev.ProcessName, exe)
+		}
+	}
+	return fmt.Sprintf("%q", ev.ProcessName)
+}
+
 // Developer toolchains legitimately write a binary into /tmp and execute it a moment later
 // (`go test`, `go run`, `cc` + `ld`, `cargo`, `make` ...). Real droppers do the same, so the
 // alert is NOT suppressed: it is downgraded to "low" when the parent is a build tool and the

@@ -17,8 +17,16 @@ type NetDetector struct {
 	standardWebPorts map[int]bool
 	window           time.Duration
 	burstThreshold   int
-	pidConns         map[uint32][]time.Time
+	pidConns         map[uint32][]netConn
 	lastBurstAlert   map[uint32]time.Time
+	webBurstThresh   int
+	ProcExe          func(pid uint32) string
+}
+
+type netConn struct {
+	ts   time.Time
+	ip   string
+	port int
 }
 
 func NewNetDetector() *NetDetector {
@@ -43,7 +51,9 @@ func NewNetDetector() *NetDetector {
 		},
 		window:         5 * time.Second,
 		burstThreshold: 10,
-		pidConns:       make(map[uint32][]time.Time),
+		webBurstThresh: 60,
+		ProcExe:        defaultProcExe,
+		pidConns:       make(map[uint32][]netConn),
 		lastBurstAlert: make(map[uint32]time.Time),
 	}
 }
@@ -110,6 +120,12 @@ func (d *NetDetector) Evaluate(ev schema.SecurityEvent) []schema.Alert {
 	return alerts
 }
 
+// checkBurst classifies the recent connection pattern of one PID instead of just counting:
+//   - many DIFFERENT PORTS on one host            -> port scan            (high)
+//   - many connections to NON-web ports            -> scan / beacon        (medium)
+//   - a very large number of web connections       -> flood / crawler      (low)
+//
+// A browser opening 10+ connections to many different hosts on 443 is normal and is NOT an alert.
 func (d *NetDetector) checkBurst(ev schema.SecurityEvent, dstIP string, port int) *schema.Alert {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -120,36 +136,66 @@ func (d *NetDetector) checkBurst(ev schema.SecurityEvent, dstIP string, port int
 	}
 	cutoff := now.Add(-d.window)
 
-	times := d.pidConns[ev.PID]
-	kept := times[:0]
-	for _, ts := range times {
-		if ts.After(cutoff) {
-			kept = append(kept, ts)
+	kept := d.pidConns[ev.PID][:0]
+	for _, c := range d.pidConns[ev.PID] {
+		if c.ts.After(cutoff) {
+			kept = append(kept, c)
 		}
 	}
-	kept = append(kept, now)
+	kept = append(kept, netConn{ts: now, ip: dstIP, port: port})
 	d.pidConns[ev.PID] = kept
 
 	if len(d.pidConns) > 2048 {
-		for pid, tsList := range d.pidConns {
-			if len(tsList) == 0 || tsList[len(tsList)-1].Before(cutoff) {
+		for pid, list := range d.pidConns {
+			if len(list) == 0 || list[len(list)-1].ts.Before(cutoff) {
 				delete(d.pidConns, pid)
 				delete(d.lastBurstAlert, pid)
 			}
 		}
 	}
 
-	if len(kept) >= d.burstThreshold {
-		if last, ok := d.lastBurstAlert[ev.PID]; !ok || now.Sub(last) >= d.window {
-			d.lastBurstAlert[ev.PID] = now
-			return &schema.Alert{
-				RuleID:      "NET-003",
-				RuleName:    "Outbound Connection Burst (Scan/Beacon Indicator)",
-				Severity:    "medium",
-				Description: fmt.Sprintf("Process %q (PID=%d) made %d connections in %s (latest: %s:%d)", ev.ProcessName, ev.PID, len(kept), d.window, dstIP, port),
-				Event:       ev,
-			}
+	portsPerIP := map[string]map[int]bool{}
+	dests := map[string]bool{}
+	nonWeb := 0
+	for _, c := range kept {
+		if portsPerIP[c.ip] == nil {
+			portsPerIP[c.ip] = map[int]bool{}
+		}
+		portsPerIP[c.ip][c.port] = true
+		dests[c.ip+":"+strconv.Itoa(c.port)] = true
+		if !d.standardWebPorts[c.port] {
+			nonWeb++
 		}
 	}
-	return nil
+	maxPorts := 0
+	for _, ps := range portsPerIP {
+		if len(ps) > maxPorts {
+			maxPorts = len(ps)
+		}
+	}
+
+	severity, kind := "", ""
+	switch {
+	case maxPorts >= d.burstThreshold:
+		severity, kind = "high", fmt.Sprintf("port-scan pattern: %d different ports on one host", maxPorts)
+	case nonWeb >= d.burstThreshold:
+		severity, kind = "medium", fmt.Sprintf("%d connections to non-web ports", nonWeb)
+	case len(kept) >= d.webBurstThresh:
+		severity, kind = "low", "very high rate of web connections"
+	default:
+		return nil
+	}
+
+	if last, ok := d.lastBurstAlert[ev.PID]; ok && now.Sub(last) < d.window {
+		return nil
+	}
+	d.lastBurstAlert[ev.PID] = now
+	return &schema.Alert{
+		RuleID:   "NET-003",
+		RuleName: "Outbound Connection Burst (Scan/Beacon Indicator)",
+		Severity: severity,
+		Description: fmt.Sprintf("Process %s (PID=%d) made %d connections to %d destinations in %s (%s; latest: %s:%d)",
+			labelFor(d.ProcExe, ev), ev.PID, len(kept), len(dests), d.window, kind, dstIP, port),
+		Event: ev,
+	}
 }
