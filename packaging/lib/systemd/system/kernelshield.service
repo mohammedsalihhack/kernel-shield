@@ -1,8 +1,8 @@
 [Unit]
 Description=KernelShield eBPF Security Observability & Enforcement Agent
 Documentation=file:///usr/share/doc/kernelshield/README.Debian
-After=network-online.target postgresql.service
-Wants=network-online.target postgresql.service
+After=network-online.target postgresql.service kernelshield-db.service
+Wants=network-online.target postgresql.service kernelshield-db.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 

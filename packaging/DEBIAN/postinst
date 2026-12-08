@@ -65,7 +65,7 @@ ENVEOF
 
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
-        systemctl enable kernelshield.service kernelshield-prune.timer >/dev/null 2>&1 || true
+        systemctl enable kernelshield-db.service kernelshield.service kernelshield-prune.timer >/dev/null 2>&1 || true
         systemctl reset-failed kernelshield.service >/dev/null 2>&1 || true
         systemctl restart kernelshield.service || echo "[KernelShield] WARNING: service failed to start. Run: sudo kernelshield-doctor ; journalctl -u kernelshield -e" >&2
         systemctl start kernelshield-prune.timer >/dev/null 2>&1 || true

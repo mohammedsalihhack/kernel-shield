@@ -4,7 +4,7 @@
 set -euo pipefail
 
 PKG_NAME="kernelshield"
-PKG_VER="${PKG_VER:-1.1.6}"
+PKG_VER="${PKG_VER:-1.1.7}"
 PKG_ARCH="amd64"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$REPO_ROOT/dist"
