@@ -41,6 +41,10 @@ type Config struct {
 	// Sustain = consecutive 1s samples a process must stay above a limit before it is
 	// reported/frozen (0 -> default 5). Avoids acting on short legitimate spikes.
 	Sustain int
+	// CPUSustain = consecutive samples a process must stay above the CPU limit (0 -> default 30).
+	// Compilers, compressors and encoders legitimately pin a core for several seconds; a runaway
+	// is a process that does it for a long time. Memory growth is judged with the shorter Sustain.
+	CPUSustain int
 	// ExtraAllow = additional process names (comm) that are never acted on.
 	ExtraAllow []string
 	// TrustedExePrefixes = directories an allow-listed binary must live in (default: system dirs).
@@ -57,7 +61,8 @@ type ResourceGuard struct {
 	allowlisted    map[string]bool
 	ticksPerSec    float64
 
-	strikes     map[uint32]int    // consecutive over-limit samples
+	strikes     map[uint32]int    // consecutive over-limit samples (memory)
+	cpuStrikes  map[uint32]int    // consecutive over-limit samples (CPU)
 	startTimes  map[uint32]uint64 // /proc/<pid>/stat starttime seen at scan (identity check)
 	frozenStart map[uint32]uint64
 }
@@ -85,6 +90,9 @@ func NewResourceGuard(hostID string, cfg Config) *ResourceGuard {
 	if cfg.Sustain <= 0 {
 		cfg.Sustain = 5
 	}
+	if cfg.CPUSustain <= 0 {
+		cfg.CPUSustain = 30
+	}
 	if len(cfg.TrustedExePrefixes) == 0 {
 		cfg.TrustedExePrefixes = []string{"/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/", "/snap/", "/var/lib/snapd/"}
 	}
@@ -92,6 +100,7 @@ func NewResourceGuard(hostID string, cfg Config) *ResourceGuard {
 	g := &ResourceGuard{
 		cfg:           cfg,
 		strikes:       make(map[uint32]int),
+		cpuStrikes:    make(map[uint32]int),
 		startTimes:    make(map[uint32]uint64),
 		frozenStart:   make(map[uint32]uint64),
 		hostID:        hostID,
@@ -113,6 +122,10 @@ func NewResourceGuard(hostID string, cfg Config) *ResourceGuard {
 			"firefox": true, "Web Content": true, "chrome": true, "chromium": true,
 			"snapd": true, "dbus-daemon": true, "pipewire": true, "pulseaudio": true,
 			"sshd": true, "cron": true, "NetworkManager": true, "systemd-journal": true,
+			// legitimate CPU-heavy tools
+			"compile": true, "link": true, "cgo": true, "asm": true, "cc1": true, "cc1plus": true,
+			"gcc": true, "g++": true, "ld": true, "collect2": true, "rustc": true, "cargo": true,
+			"dpkg-deb": true, "xz": true, "gzip": true, "bzip2": true, "zstd": true, "ffmpeg": true,
 		},
 	}
 	for _, n := range cfg.ExtraAllow {
@@ -307,6 +320,7 @@ func (g *ResourceGuard) scanProcesses(now time.Time) []schema.SecurityEvent {
 	pageSize := uint64(os.Getpagesize())
 	nextTicks := make(map[uint32]uint64, len(entries))
 	nextStrikes := make(map[uint32]int, len(g.strikes))
+	nextCPU := make(map[uint32]int, len(g.cpuStrikes))
 	nextStarts := make(map[uint32]uint64, len(entries))
 	var events []schema.SecurityEvent
 
@@ -362,16 +376,25 @@ func (g *ResourceGuard) scanProcesses(now time.Time) []schema.SecurityEvent {
 			cpuPct = (deltaTicks / g.ticksPerSec) / elapsedSec * 100.0
 		}
 
-		if !alreadyFrozen && (rssMB >= g.cfg.MemLimitMB || cpuPct >= g.cfg.CPULimitPct) {
+		memOver := rssMB >= g.cfg.MemLimitMB
+		cpuOver := cpuPct >= g.cfg.CPULimitPct
+		if !alreadyFrozen && (memOver || cpuOver) {
 			g.mu.Lock()
-			strikes := g.strikes[pid] + 1
+			ms, cs := g.strikes[pid], g.cpuStrikes[pid]
 			g.mu.Unlock()
-			nextStrikes[pid] = strikes
-			if strikes%g.cfg.Sustain != 0 {
-				continue // over the limit, but not for long enough yet
+			if memOver {
+				ms++
+				nextStrikes[pid] = ms
 			}
-			reason := fmt.Sprintf("rss=%dMB (limit=%dMB), cpu=%.1f%% (limit=%.1f%%), sustained=%d samples",
-				rssMB, g.cfg.MemLimitMB, cpuPct, g.cfg.CPULimitPct, strikes)
+			if cpuOver {
+				cs++
+				nextCPU[pid] = cs
+			}
+			if !((memOver && ms%g.cfg.Sustain == 0) || (cpuOver && cs%g.cfg.CPUSustain == 0)) {
+				continue // over a limit, but not for long enough yet
+			}
+			reason := fmt.Sprintf("rss=%dMB (limit=%dMB, sustained %d samples), cpu=%.1f%% (limit=%.1f%%, sustained %d samples)",
+				rssMB, g.cfg.MemLimitMB, ms, cpuPct, g.cfg.CPULimitPct, cs)
 
 			events = append(events, schema.SecurityEvent{
 				SchemaVersion: schema.CurrentSchemaVersion,
@@ -394,6 +417,7 @@ func (g *ResourceGuard) scanProcesses(now time.Time) []schema.SecurityEvent {
 	g.mu.Lock()
 	g.prevProcTicks = nextTicks
 	g.strikes = nextStrikes
+	g.cpuStrikes = nextCPU
 	g.startTimes = nextStarts
 	g.mu.Unlock()
 

@@ -201,6 +201,7 @@ func main() {
 	cpuLimitPct := flag.Float64("cpu-limit-pct", 90.0, "CrashGuard per-process CPU spike threshold in percent")
 	logEvents := flag.Bool("log-events", false, "print every event to stdout/journal (very verbose; alerts and stats are always printed)")
 	guardSustain := flag.Int("crashguard-sustain", 5, "CrashGuard: consecutive 1s samples above a limit before acting")
+	guardCPUSustain := flag.Int("crashguard-cpu-sustain", 30, "CrashGuard: consecutive 1s samples above the CPU limit before acting (memory uses -crashguard-sustain)")
 	guardAllow := flag.String("crashguard-allow", "", "CrashGuard: extra comma-separated process names that are never frozen")
 	desktopNotify := flag.Bool("desktop-notify", true, "Send Linux desktop popup notifications on high/critical alerts")
 	notifyUser := flag.String("notify-user", "", "Desktop username for popup notifications (auto-detected if empty)")
@@ -322,6 +323,7 @@ func main() {
 		MemLimitMB:    *memLimitMB,
 		CPULimitPct:   *cpuLimitPct,
 		Sustain:       *guardSustain,
+		CPUSustain:    *guardCPUSustain,
 		ExtraAllow:    strings.Split(*guardAllow, ","),
 		EnforceFreeze: desiredMode == policy.ModeEnforce,
 	})

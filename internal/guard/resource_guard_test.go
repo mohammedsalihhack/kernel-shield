@@ -181,3 +181,54 @@ func procState(t *testing.T, pid uint32) byte {
 	i := strings.LastIndexByte(string(b), ')')
 	return string(b)[i+2]
 }
+
+func writeFakeProcCPU(t *testing.T, root string, pid int, comm string, utime uint64) {
+	t.Helper()
+	dir := filepath.Join(root, strconv.Itoa(pid))
+	_ = os.MkdirAll(dir, 0o755)
+	f := make([]string, 50)
+	for i := range f {
+		f[i] = "0"
+	}
+	f[0] = "S"
+	f[11] = strconv.FormatUint(utime, 10) // field 14 utime
+	f[19] = "777"
+	_ = os.WriteFile(filepath.Join(dir, "stat"), []byte(strconv.Itoa(pid)+" ("+comm+") "+strings.Join(f, " ")), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "statm"), []byte("1000 100 0 0 0 0 0\n"), 0o644) // tiny RSS
+}
+
+// A busy single thread (compiler, compressor) must not alert after a few seconds; a long one must.
+func TestCPUNeedsLongerWindowThanMemory(t *testing.T) {
+	root := t.TempDir()
+	rg := NewResourceGuard("h", Config{ProcBaseDir: root, PSIBaseDir: filepath.Join(root, "x"),
+		MemLimitMB: 4000, CPULimitPct: 90, Sustain: 5, CPUSustain: 10})
+	now := time.Now()
+	var fired int
+	for i := 0; i <= 12; i++ {
+		writeFakeProcCPU(t, root, 6000, "hotloop", uint64(i*100)) // 100 ticks/s == 100% of one core
+		if ev := rg.scanProcesses(now.Add(time.Duration(i) * time.Second)); len(ev) > 0 {
+			fired++
+			if i < 10 {
+				t.Fatalf("CPU alert after only %d samples (window is 10)", i)
+			}
+		}
+	}
+	if fired == 0 {
+		t.Fatal("a process pinned at 100%% CPU for 12s must eventually alert")
+	}
+}
+
+func TestBuildAndCompressionToolsAreAllowlistedWhenInSystemDirs(t *testing.T) {
+	root := t.TempDir()
+	rg := NewResourceGuard("h", Config{ProcBaseDir: root, PSIBaseDir: filepath.Join(root, "x"),
+		MemLimitMB: 4000, CPULimitPct: 90, Sustain: 1, CPUSustain: 1})
+	now := time.Now()
+	for i := 0; i < 4; i++ {
+		writeFakeProcCPU(t, root, 6100, "dpkg-deb", uint64(i*100))
+		_ = os.Remove(filepath.Join(root, "6100", "exe"))
+		_ = os.Symlink("/usr/bin/dpkg-deb", filepath.Join(root, "6100", "exe"))
+		if ev := rg.scanProcesses(now.Add(time.Duration(i) * time.Second)); len(ev) != 0 {
+			t.Fatalf("dpkg-deb from /usr/bin must be exempt, got %+v", ev)
+		}
+	}
+}

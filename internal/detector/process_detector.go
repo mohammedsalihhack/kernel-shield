@@ -94,7 +94,7 @@ func (d *ProcessDetector) Evaluate(ev schema.SecurityEvent) []schema.Alert {
 		// A human typing sudo in a shell is routine (low). sudo/su/pkexec started by anything else
 		// (a script interpreter, a server, a GUI app, cron) deserves attention (medium).
 		sev := "medium"
-		if ev.UID >= 1000 && d.shells[ev.ParentName] {
+		if ev.UID >= 1000 && (d.shells[ev.ParentName] || isDesktopComponent(ev.ParentName)) {
 			sev = "low"
 		}
 		alerts = append(alerts, schema.Alert{
@@ -118,4 +118,16 @@ func (d *ProcessDetector) Evaluate(ev schema.SecurityEvent) []schema.Alert {
 	}
 
 	return alerts
+}
+
+// isDesktopComponent matches well-known desktop-environment helpers that legitimately call
+// pkexec/sudo (power manager, settings daemons, polkit agents). Name-based, so it only lowers
+// severity to "low"; it never hides the event.
+func isDesktopComponent(name string) bool {
+	for _, pfx := range []string{"xfce4-", "gnome-", "kde", "plasma", "polkit", "lxqt-", "mate-", "cinnamon", "budgie-"} {
+		if strings.HasPrefix(name, pfx) {
+			return true
+		}
+	}
+	return false
 }

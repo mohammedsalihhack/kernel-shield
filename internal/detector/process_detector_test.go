@@ -102,3 +102,20 @@ func TestTempExecFromBuildToolIsLowButShellIsHigh(t *testing.T) {
 		t.Errorf("tmp exec by root even with build parent = %q, want high", got)
 	}
 }
+
+func TestPkexecFromDesktopComponentIsLow(t *testing.T) {
+	det := NewProcessDetector()
+	for parent, want := range map[string]string{"xfce4-power-man": "low", "gnome-control-c": "low", "python3": "medium"} {
+		ev := schema.SecurityEvent{Module: "process", EventType: "process_exec", PID: 5, UID: 1000,
+			ProcessName: "pkexec", ParentName: parent, Executable: "/usr/bin/pkexec", Timestamp: time.Now().UTC()}
+		got := ""
+		for _, a := range det.Evaluate(ev) {
+			if a.RuleID == "PROC-003" {
+				got = a.Severity
+			}
+		}
+		if got != want {
+			t.Errorf("pkexec parent %q = %q, want %q", parent, got, want)
+		}
+	}
+}
