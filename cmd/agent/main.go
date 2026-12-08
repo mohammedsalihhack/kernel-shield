@@ -259,6 +259,23 @@ func main() {
 		})
 	}
 
+	// Started while PostgreSQL was down? Do not stay memory-only forever: when the database
+	// returns, stop gracefully and let systemd (Restart=always) start us with persistence.
+	if repo == nil && dsn != "" {
+		go storage.WatchUntilAvailable(ctx, 30*time.Second,
+			func(c context.Context) error {
+				r, perr := storage.NewPostgresRepo(c, dsn)
+				if perr != nil {
+					return perr
+				}
+				return r.Close()
+			},
+			func() {
+				log.Printf("[INFO] PostgreSQL is available again - restarting to enable persistence")
+				stop()
+			})
+	}
+
 	procCol, err := collector.NewProcessCollector(hostname)
 	if err != nil {
 		log.Fatalf("init process collector failed: %v", err)

@@ -40,6 +40,18 @@ else
     else bad "cannot log in with configured DSN"; hint "sudo kernelshield-setup"; fi
 fi
 
+if command -v pg_lsclusters >/dev/null 2>&1; then
+    DOWN="$(pg_lsclusters 2>/dev/null | awk 'NR>1 && $4=="down"{print $1"/"$2}' | head -n1)"
+    [ -n "$DOWN" ] && { bad "PostgreSQL cluster $DOWN is DOWN (the postgresql.service wrapper can still say 'active')"; hint "sudo systemctl enable --now postgresql ; sudo pg_ctlcluster ${DOWN%/*} ${DOWN#*/} start ; then: sudo systemctl restart kernelshield"; }
+fi
+if command -v journalctl >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
+    LAST="$(journalctl -u kernelshield -n 300 --no-pager 2>/dev/null | grep '\[STATS\]' | tail -n1)"
+    case "$LAST" in
+        *db=disabled*) bad "agent is running WITHOUT a database (memory-only): events, alerts and audit are lost on restart"; hint "fix PostgreSQL, then it restarts itself within ~30s (or: sudo systemctl restart kernelshield)";;
+        *"db("*) ok "agent is persisting to the database";;
+    esac
+fi
+
 echo; echo "Service & security posture"
 systemctl is-active --quiet kernelshield 2>/dev/null && ok "service running" || bad "service not running -> journalctl -u kernelshield -e"
 [ -r "$ENV_FILE" ] && { [ "$(stat -c %a "$ENV_FILE")" = "600" ] && ok "env file permissions 0600" || bad "env file permissions not 0600"; }

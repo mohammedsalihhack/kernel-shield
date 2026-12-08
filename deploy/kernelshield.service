@@ -15,7 +15,7 @@ Group=root
 Environment=KS_MODE=observe KS_API_ADDR=127.0.0.1:8080 KS_XDP_IFACE=ks-xdp-off KS_XDP_PPS=25 KS_MEM_LIMIT_MB=400 KS_CPU_LIMIT_PCT=90 KS_DESKTOP_NOTIFY=true KS_LOG_EVENTS=false
 EnvironmentFile=-/etc/kernelshield/kernelshield.env
 ExecStart=/usr/bin/kernelshield-agent -mode ${KS_MODE} -api-addr ${KS_API_ADDR} -xdp-iface ${KS_XDP_IFACE} -xdp-pps ${KS_XDP_PPS} -mem-limit-mb ${KS_MEM_LIMIT_MB} -cpu-limit-pct ${KS_CPU_LIMIT_PCT} -desktop-notify=${KS_DESKTOP_NOTIFY} -log-events=${KS_LOG_EVENTS}
-Restart=on-failure
+Restart=always
 RestartSec=5s
 KillSignal=SIGINT
 TimeoutStopSec=15s
