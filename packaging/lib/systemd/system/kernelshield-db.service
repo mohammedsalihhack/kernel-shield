@@ -1,0 +1,15 @@
+[Unit]
+Description=Ensure the PostgreSQL cluster used by KernelShield is running
+Documentation=file:///usr/share/doc/kernelshield/README.Debian
+After=postgresql.service
+Wants=postgresql.service
+Before=kernelshield.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/kernelshield-ensure-db
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

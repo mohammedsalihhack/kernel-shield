@@ -1,14 +1,16 @@
 package guard
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/salih/kernel-shield/internal/schema"
 )
@@ -35,6 +37,18 @@ type Config struct {
 	PSIMemThresh  float64
 	PSICPUThresh  float64
 	EnforceFreeze bool
+
+	// Sustain = consecutive 1s samples a process must stay above a limit before it is
+	// reported/frozen (0 -> default 5). Avoids acting on short legitimate spikes.
+	Sustain int
+	// CPUSustain = consecutive samples a process must stay above the CPU limit (0 -> default 30).
+	// Compilers, compressors and encoders legitimately pin a core for several seconds; a runaway
+	// is a process that does it for a long time. Memory growth is judged with the shorter Sustain.
+	CPUSustain int
+	// ExtraAllow = additional process names (comm) that are never acted on.
+	ExtraAllow []string
+	// TrustedExePrefixes = directories an allow-listed binary must live in (default: system dirs).
+	TrustedExePrefixes []string
 }
 
 type ResourceGuard struct {
@@ -46,6 +60,11 @@ type ResourceGuard struct {
 	frozenPIDs     map[uint32]string
 	allowlisted    map[string]bool
 	ticksPerSec    float64
+
+	strikes     map[uint32]int    // consecutive over-limit samples (memory)
+	cpuStrikes  map[uint32]int    // consecutive over-limit samples (CPU)
+	startTimes  map[uint32]uint64 // /proc/<pid>/stat starttime seen at scan (identity check)
+	frozenStart map[uint32]uint64
 }
 
 func NewResourceGuard(hostID string, cfg Config) *ResourceGuard {
@@ -68,8 +87,22 @@ func NewResourceGuard(hostID string, cfg Config) *ResourceGuard {
 		cfg.PSICPUThresh = 25.0
 	}
 
-	return &ResourceGuard{
+	if cfg.Sustain <= 0 {
+		cfg.Sustain = 5
+	}
+	if cfg.CPUSustain <= 0 {
+		cfg.CPUSustain = 30
+	}
+	if len(cfg.TrustedExePrefixes) == 0 {
+		cfg.TrustedExePrefixes = []string{"/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/", "/snap/", "/var/lib/snapd/"}
+	}
+
+	g := &ResourceGuard{
 		cfg:           cfg,
+		strikes:       make(map[uint32]int),
+		cpuStrikes:    make(map[uint32]int),
+		startTimes:    make(map[uint32]uint64),
+		frozenStart:   make(map[uint32]uint64),
 		hostID:        hostID,
 		prevProcTicks: make(map[uint32]uint64),
 		frozenPIDs:    make(map[uint32]string),
@@ -84,8 +117,73 @@ func NewResourceGuard(hostID string, cfg Config) *ResourceGuard {
 			"file:// Content": true, "WebExtensions": true, "RDD Process": true,
 			"Socket Process": true, "Utility Process": true,
 			"go": true, "clang": true, "dpkg": true, "apt": true,
+			// Ubuntu / GNOME desktop (the previous list only covered Kali / XFCE / firefox-esr)
+			"gnome-shell": true, "gnome-session-b": true, "gnome-terminal-": true, "Xwayland": true,
+			"firefox": true, "Web Content": true, "chrome": true, "chromium": true,
+			"snapd": true, "dbus-daemon": true, "pipewire": true, "pulseaudio": true,
+			"sshd": true, "cron": true, "NetworkManager": true, "systemd-journal": true,
+			// legitimate CPU-heavy tools
+			"compile": true, "link": true, "cgo": true, "asm": true, "cc1": true, "cc1plus": true,
+			"gcc": true, "g++": true, "ld": true, "collect2": true, "rustc": true, "cargo": true,
+			"dpkg-deb": true, "xz": true, "gzip": true, "bzip2": true, "zstd": true, "ffmpeg": true,
 		},
 	}
+	for _, n := range cfg.ExtraAllow {
+		if n = strings.TrimSpace(n); n != "" {
+			g.allowlisted[n] = true
+		}
+	}
+	return g
+}
+
+// exePath returns where /proc/<pid>/exe points ("" if unreadable, e.g. kernel threads).
+func (g *ResourceGuard) exePath(pid uint32) string {
+	p, err := os.Readlink(filepath.Join(g.cfg.ProcBaseDir, strconv.FormatUint(uint64(pid), 10), "exe"))
+	if err != nil {
+		return ""
+	}
+	return p
+}
+
+// isTrusted reports whether the process is allow-listed by name AND runs a binary from a
+// trusted system directory. A process that merely renames itself (prctl PR_SET_NAME, or a copy
+// called "bash" in /tmp or $HOME) does NOT inherit the exemption.
+func (g *ResourceGuard) isTrusted(pid uint32, comm string) bool {
+	if !g.allowlisted[comm] {
+		return false
+	}
+	exe := g.exePath(pid)
+	if exe == "" || strings.HasSuffix(exe, " (deleted)") {
+		return false
+	}
+	for _, pfx := range g.cfg.TrustedExePrefixes {
+		if strings.HasPrefix(exe, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseProcStatStart returns field 22 (starttime, clock ticks since boot) of /proc/<pid>/stat.
+func parseProcStatStart(raw string) (uint64, bool) {
+	i := strings.LastIndexByte(raw, ')')
+	if i < 0 {
+		return 0, false
+	}
+	f := strings.Fields(raw[i+1:])
+	if len(f) < 20 { // field 22 overall == index 19 after ")" (field 3 is index 0)
+		return 0, false
+	}
+	v, err := strconv.ParseUint(f[19], 10, 64)
+	return v, err == nil
+}
+
+func (g *ResourceGuard) readStartTime(pid uint32) (uint64, bool) {
+	b, err := os.ReadFile(filepath.Join(g.cfg.ProcBaseDir, strconv.FormatUint(uint64(pid), 10), "stat"))
+	if err != nil {
+		return 0, false
+	}
+	return parseProcStatStart(string(b))
 }
 
 func (g *ResourceGuard) SetEnforce(enforce bool) {
@@ -221,6 +319,9 @@ func (g *ResourceGuard) scanProcesses(now time.Time) []schema.SecurityEvent {
 	selfPID := uint32(os.Getpid())
 	pageSize := uint64(os.Getpagesize())
 	nextTicks := make(map[uint32]uint64, len(entries))
+	nextStrikes := make(map[uint32]int, len(g.strikes))
+	nextCPU := make(map[uint32]int, len(g.cpuStrikes))
+	nextStarts := make(map[uint32]uint64, len(entries))
 	var events []schema.SecurityEvent
 
 	for _, entry := range entries {
@@ -245,8 +346,11 @@ func (g *ResourceGuard) scanProcesses(now time.Time) []schema.SecurityEvent {
 			continue
 		}
 		nextTicks[pid] = ticks
+		if st, ok := parseProcStatStart(string(statBytes)); ok {
+			nextStarts[pid] = st
+		}
 
-		if g.allowlisted[comm] {
+		if g.isTrusted(pid, comm) {
 			continue
 		}
 
@@ -272,9 +376,25 @@ func (g *ResourceGuard) scanProcesses(now time.Time) []schema.SecurityEvent {
 			cpuPct = (deltaTicks / g.ticksPerSec) / elapsedSec * 100.0
 		}
 
-		if !alreadyFrozen && (rssMB >= g.cfg.MemLimitMB || cpuPct >= g.cfg.CPULimitPct) {
-			reason := fmt.Sprintf("rss=%dMB (limit=%dMB), cpu=%.1f%% (limit=%.1f%%)",
-				rssMB, g.cfg.MemLimitMB, cpuPct, g.cfg.CPULimitPct)
+		memOver := rssMB >= g.cfg.MemLimitMB
+		cpuOver := cpuPct >= g.cfg.CPULimitPct
+		if !alreadyFrozen && (memOver || cpuOver) {
+			g.mu.Lock()
+			ms, cs := g.strikes[pid], g.cpuStrikes[pid]
+			g.mu.Unlock()
+			if memOver {
+				ms++
+				nextStrikes[pid] = ms
+			}
+			if cpuOver {
+				cs++
+				nextCPU[pid] = cs
+			}
+			if !((memOver && ms%g.cfg.Sustain == 0) || (cpuOver && cs%g.cfg.CPUSustain == 0)) {
+				continue // over a limit, but not for long enough yet
+			}
+			reason := fmt.Sprintf("rss=%dMB (limit=%dMB, sustained %d samples), cpu=%.1f%% (limit=%.1f%%, sustained %d samples)",
+				rssMB, g.cfg.MemLimitMB, ms, cpuPct, g.cfg.CPULimitPct, cs)
 
 			events = append(events, schema.SecurityEvent{
 				SchemaVersion: schema.CurrentSchemaVersion,
@@ -296,6 +416,9 @@ func (g *ResourceGuard) scanProcesses(now time.Time) []schema.SecurityEvent {
 
 	g.mu.Lock()
 	g.prevProcTicks = nextTicks
+	g.strikes = nextStrikes
+	g.cpuStrikes = nextCPU
+	g.startTimes = nextStarts
 	g.mu.Unlock()
 
 	return events
@@ -321,7 +444,7 @@ func parseProcStat(raw string) (comm string, totalTicks uint64, ok bool) {
 }
 
 func (g *ResourceGuard) FreezeRunawayPID(pid uint32, comm, reason string) (bool, error) {
-	if pid <= 100 || pid == uint32(os.Getpid()) || g.allowlisted[comm] {
+	if pid <= 100 || pid == uint32(os.Getpid()) || g.isTrusted(pid, comm) {
 		return false, fmt.Errorf("refusing to freeze protected process %q (PID=%d)", comm, pid)
 	}
 
@@ -335,16 +458,46 @@ func (g *ResourceGuard) FreezeRunawayPID(pid uint32, comm, reason string) (bool,
 		return false, nil
 	}
 
-	if err := syscall.Kill(int(pid), syscall.SIGSTOP); err != nil {
+	// Pin the process with a pidfd FIRST, then verify it is still the process that was measured.
+	// While the pidfd is open the PID cannot be recycled, so the signal cannot hit a stranger.
+	fd, err := unix.PidfdOpen(int(pid), 0)
+	if err != nil {
+		return false, fmt.Errorf("pidfd_open(%d): %w", pid, err)
+	}
+	defer unix.Close(fd)
+
+	want, seen := g.startTimes[pid]
+	cur, ok := g.readStartTime(pid)
+	if !seen || !ok || cur != want {
+		return false, errors.New("process identity changed since it was measured (PID reuse?) - refusing to signal")
+	}
+	if err := unix.PidfdSendSignal(fd, unix.SIGSTOP, nil, 0); err != nil {
 		return false, err
 	}
 	g.frozenPIDs[pid] = reason
+	g.frozenStart[pid] = cur
 	return true, nil
 }
 
 func (g *ResourceGuard) UnfreezePID(pid uint32) error {
 	g.mu.Lock()
+	want, had := g.frozenStart[pid]
 	delete(g.frozenPIDs, pid)
+	delete(g.frozenStart, pid)
 	g.mu.Unlock()
-	return syscall.Kill(int(pid), syscall.SIGCONT)
+
+	fd, err := unix.PidfdOpen(int(pid), 0)
+	if err != nil {
+		if errors.Is(err, unix.ESRCH) {
+			return nil // already gone
+		}
+		return err
+	}
+	defer unix.Close(fd)
+	if had {
+		if cur, ok := g.readStartTime(pid); !ok || cur != want {
+			return errors.New("process identity changed - not sending SIGCONT")
+		}
+	}
+	return unix.PidfdSendSignal(fd, unix.SIGCONT, nil, 0)
 }

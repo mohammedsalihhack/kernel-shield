@@ -1,0 +1,19 @@
+KernelShield 1.0.1
+==================
+Default: OBSERVE mode. Nothing is blocked until you change KS_MODE in /etc/kernelshield/kernelshield.env
+(then: sudo systemctl restart kernelshield). Always run Observe first and review alerts.
+
+Commands
+  sudo kernelshield-doctor        check kernel/BPF-LSM/BTF/PostgreSQL/XDP and show fixes
+  sudo kernelshield-token         print API token (--rotate to change)
+  sudo kernelshield-setup         (re)provision database, safe to re-run
+  sudo kernelshield-prune         apply retention now (timer runs it daily)
+
+Honest limitations
+  * A host-based agent can be bypassed by an attacker with full root/kernel control.
+  * XDP does not stop volumetric attacks that saturate your upstream link.
+  * Ransomware detection is behavioural; it cannot decrypt files already encrypted.
+  * ALL API endpoints except /api/v1/health need the Bearer token (single shared token, not multi-user).
+  * The console listens on 127.0.0.1 only. Do not expose it without TLS + authentication in front.
+  * CrashGuard enforcement uses SIGSTOP on processes above a RSS/CPU threshold (defaults 400 MB / 90%) that stays above it for 5 consecutive seconds. Allow-listed names only count when the binary lives in a system directory.
+    Raise thresholds before enabling Enforce on a desktop.

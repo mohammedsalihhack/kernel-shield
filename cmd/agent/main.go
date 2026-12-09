@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -34,7 +35,6 @@ const (
 	dbBatchMax       = 100
 	maxEventAge      = 24 * time.Hour
 	maxEventRows     = 50000
-	defaultLocalDSN  = "postgres://kernelshield_app:ks_local_dev_pass@127.0.0.1:5432/kernelshield?sslmode=disable"
 	runtimeTokenPath = "/run/kernelshield.token"
 )
 
@@ -50,6 +50,16 @@ type agentController struct {
 	xdpPPS     uint32
 	xdpICMP    uint32
 	crashGuard *guard.ResourceGuard
+}
+
+// audit writes an audit record and reports (instead of silently dropping) any failure.
+func (c *agentController) audit(ctx context.Context, e storage.AuditEntry) {
+	if c.repo == nil {
+		return
+	}
+	if err := c.repo.RecordAudit(ctx, e); err != nil {
+		log.Printf("[AUDIT-ERR] failed to persist audit record action=%s target=%s: %v", e.Action, e.TargetID, err)
+	}
 }
 
 func (c *agentController) HostID() string           { return c.hostID }
@@ -71,14 +81,18 @@ func (c *agentController) SetGlobalMode(ctx context.Context, mode policy.Mode, a
 }
 
 func (c *agentController) ProtectPath(ctx context.Context, path, actor string) error {
-	if err := os.MkdirAll(path, 0o755); err != nil {
-		return err
+	// Never create directories as root on behalf of an API caller: the path must already exist.
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("path must be absolute")
+	}
+	if _, err := os.Stat(path); err != nil {
+		return fmt.Errorf("path %q does not exist: create it first (KernelShield no longer creates directories as root)", path)
 	}
 	if err := c.lsmCol.PolicyMgr.ProtectPath(path); err != nil {
 		return err
 	}
 	if c.repo != nil {
-		_ = c.repo.RecordAudit(ctx, storage.AuditEntry{
+		c.audit(ctx, storage.AuditEntry{
 			Actor:      actor,
 			Action:     "protect_path_added",
 			TargetType: "filesystem",
@@ -94,7 +108,7 @@ func (c *agentController) BlockExec(ctx context.Context, name, actor string) err
 		return err
 	}
 	if c.repo != nil {
-		_ = c.repo.RecordAudit(ctx, storage.AuditEntry{
+		c.audit(ctx, storage.AuditEntry{
 			Actor:      actor,
 			Action:     "block_exec_added",
 			TargetType: "process",
@@ -109,7 +123,7 @@ func (c *agentController) ReleasePID(ctx context.Context, pid uint32, actor stri
 	_ = c.lsmCol.PolicyMgr.UnquarantinePID(pid)
 	_ = c.crashGuard.UnfreezePID(pid)
 	if c.repo != nil {
-		_ = c.repo.RecordAudit(ctx, storage.AuditEntry{
+		c.audit(ctx, storage.AuditEntry{
 			Actor:      actor,
 			Action:     "pid_released",
 			TargetType: "process",
@@ -185,6 +199,10 @@ func main() {
 	xdpBlockICMP := flag.Bool("xdp-block-icmp", false, "Filter ICMP protocol packets via XDP")
 	memLimitMB := flag.Uint64("mem-limit-mb", 400, "CrashGuard per-process RSS memory threshold in MB")
 	cpuLimitPct := flag.Float64("cpu-limit-pct", 90.0, "CrashGuard per-process CPU spike threshold in percent")
+	logEvents := flag.Bool("log-events", false, "print every event to stdout/journal (very verbose; alerts and stats are always printed)")
+	guardSustain := flag.Int("crashguard-sustain", 5, "CrashGuard: consecutive 1s samples above a limit before acting")
+	guardCPUSustain := flag.Int("crashguard-cpu-sustain", 30, "CrashGuard: consecutive 1s samples above the CPU limit before acting (memory uses -crashguard-sustain)")
+	guardAllow := flag.String("crashguard-allow", "", "CrashGuard: extra comma-separated process names that are never frozen")
 	desktopNotify := flag.Bool("desktop-notify", true, "Send Linux desktop popup notifications on high/critical alerts")
 	notifyUser := flag.String("notify-user", "", "Desktop username for popup notifications (auto-detected if empty)")
 	flag.Parse()
@@ -199,7 +217,9 @@ func main() {
 	}
 
 	apiToken, wasGenerated := resolveAPIToken(*apiTokenFlag)
-	_ = os.WriteFile(runtimeTokenPath, []byte(apiToken+"\n"), 0o600)
+	if err := os.WriteFile(runtimeTokenPath, []byte(apiToken+"\n"), 0o600); err != nil {
+		log.Printf("[WARN] could not write %s: %v", runtimeTokenPath, err)
+	}
 	defer func() { _ = os.Remove(runtimeTokenPath) }()
 
 	hostname, err := os.Hostname()
@@ -208,18 +228,24 @@ func main() {
 	}
 	kernelVer := readKernelVersion()
 
-	dsn := os.Getenv("KS_DB_DSN")
-	if dsn == "" {
-		dsn = defaultLocalDSN
-	}
+	dsn := strings.TrimSpace(os.Getenv("KS_DB_DSN"))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var repo storage.Repository
-	pgRepo, err := storage.NewPostgresRepo(ctx, dsn)
+	var pgRepo *storage.PostgresRepo
+	// err declared above
+	if dsn == "" {
+		log.Printf("[WARN] KS_DB_DSN is not set — running in MEMORY-ONLY mode (events/alerts/audit are lost on restart). Run: sudo kernelshield-setup")
+		err = errors.New("no database configured")
+	} else {
+		pgRepo, err = storage.NewPostgresRepo(ctx, dsn)
+	}
 	if err != nil {
-		log.Printf("[WARN] PostgreSQL unavailable (%v) — continuing in memory-only mode", err)
+		if dsn != "" {
+			log.Printf("[WARN] PostgreSQL unavailable (%v) — continuing in memory-only mode. Run: sudo kernelshield-doctor", err)
+		}
 	} else {
 		repo = pgRepo
 		defer repo.Close()
@@ -227,10 +253,27 @@ func main() {
 		_ = repo.UpsertHost(ctx, storage.HostInfo{
 			HostID:        hostname,
 			Hostname:      hostname,
-			OSName:        "Kali Linux",
+			OSName:        readOSName(),
 			KernelVersion: kernelVer,
 			Arch:          runtime.GOARCH,
 		})
+	}
+
+	// Started while PostgreSQL was down? Do not stay memory-only forever: when the database
+	// returns, stop gracefully and let systemd (Restart=always) start us with persistence.
+	if repo == nil && dsn != "" {
+		go storage.WatchUntilAvailable(ctx, 30*time.Second,
+			func(c context.Context) error {
+				r, perr := storage.NewPostgresRepo(c, dsn)
+				if perr != nil {
+					return perr
+				}
+				return r.Close()
+			},
+			func() {
+				log.Printf("[INFO] PostgreSQL is available again - restarting to enable persistence")
+				stop()
+			})
 	}
 
 	procCol, err := collector.NewProcessCollector(hostname)
@@ -257,12 +300,12 @@ func main() {
 	}
 	defer lsmCol.Close()
 
-	sandboxDir, err := policy.EnsureDefaultTestSandbox()
-	if err != nil {
-		log.Fatalf("create sandbox dir failed: %v", err)
-	}
-	if err := lsmCol.PolicyMgr.ProtectPath(sandboxDir); err != nil {
-		log.Fatalf("protect sandbox path failed: %v", err)
+	// The demo sandbox (/tmp/ks_protected) is a convenience for the red-team scripts. If it cannot
+	// be created or is suspicious, run without it instead of crash-looping the whole agent.
+	if sandboxDir, serr := policy.EnsureDefaultTestSandbox(); serr != nil {
+		log.Printf("[WARN] demo sandbox disabled: %v", serr)
+	} else if perr := lsmCol.PolicyMgr.ProtectPath(sandboxDir); perr != nil {
+		log.Printf("[WARN] could not protect demo sandbox %s: %v", sandboxDir, perr)
 	}
 	if err := lsmCol.PolicyMgr.BlockExecutableName("ks_blocked_bin"); err != nil {
 		log.Fatalf("register blocked test binary failed: %v", err)
@@ -296,6 +339,9 @@ func main() {
 	crashGuard := guard.NewResourceGuard(hostname, guard.Config{
 		MemLimitMB:    *memLimitMB,
 		CPULimitPct:   *cpuLimitPct,
+		Sustain:       *guardSustain,
+		CPUSustain:    *guardCPUSustain,
+		ExtraAllow:    strings.Split(*guardAllow, ","),
 		EnforceFreeze: desiredMode == policy.ModeEnforce,
 	})
 
@@ -316,9 +362,10 @@ func main() {
 	}
 
 	apiSrv := api.NewServer(*apiAddr, repo, ctrl, apiToken)
+	apiSrv.AllowHosts(strings.Split(os.Getenv("KS_ALLOWED_HOSTS"), ",")...)
 	go func() {
 		if wasGenerated {
-			log.Printf("[WEB-UI] SOC Dashboard on http://%s | Generated Bearer Token: %s (also saved in %s)", *apiAddr, apiToken, runtimeTokenPath)
+			log.Printf("[WEB-UI] SOC Dashboard on http://%s | API token was auto-generated and saved root-only in %s (never logged). Show it with: sudo kernelshield-token", *apiAddr, runtimeTokenPath)
 		} else {
 			log.Printf("[WEB-UI] SOC Dashboard on http://%s | Bearer Token Auth: ENABLED", *apiAddr)
 		}
@@ -542,8 +589,11 @@ func main() {
 				}
 			}
 
-			fmt.Printf("%-11s %-18s %-7d %-5d %-15s %s\n",
-				ev.Module, ev.EventType, ev.PID, ev.UID, ev.ProcessName, detail)
+			// Enforcement-related events are always logged; the firehose of process/fs/net events is opt-in.
+			if *logEvents || ev.Module == "lsm" || ev.Module == "xdp" || ev.Module == "crashguard" {
+				fmt.Printf("%-11s %-18s %-7d %-5d %-15s %s\n",
+					ev.Module, ev.EventType, ev.PID, ev.UID, ev.ProcessName, detail)
+			}
 
 		case <-flushTicker.C:
 			flushBatch()
@@ -563,6 +613,19 @@ func main() {
 			printStats("[STATS]", repo, procCol, fsCol, netCol, lsmCol, xdpCol, alertCount, corrEngine.SuppressedAlerts(), dbErrors)
 		}
 	}
+}
+
+func readOSName() string {
+	raw, err := os.ReadFile("/etc/os-release")
+	if err != nil {
+		return "Linux"
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "PRETTY_NAME="); ok {
+			return strings.Trim(v, `"`)
+		}
+	}
+	return "Linux"
 }
 
 func readKernelVersion() string {

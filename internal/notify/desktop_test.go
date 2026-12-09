@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,5 +36,17 @@ func TestNotifierSeverityFilterAndCooldown(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if sentCount.Load() != 1 {
 		t.Fatalf("expected exactly 1 popup due to cooldown, got %d", sentCount.Load())
+	}
+}
+
+func TestSanitizeTextNeutralisesMarkupAndControlChars(t *testing.T) {
+	got := sanitizeText("<a href=\"http://evil\">x</a>\x1b[31m&\x00-rf", 100)
+	for _, bad := range []string{"<", ">", "\x1b", "\x00"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("sanitized text still contains %q: %q", bad, got)
+		}
+	}
+	if long := sanitizeText(strings.Repeat("a", 1000), 50); len([]rune(long)) > 52 {
+		t.Fatalf("not truncated: %d runes", len([]rune(long)))
 	}
 }

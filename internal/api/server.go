@@ -2,12 +2,15 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,6 +51,9 @@ type Server struct {
 	authToken  string
 	httpServer *http.Server
 
+	allowedHosts map[string]bool // lower-case host names accepted in the Host header
+	authLimiter  *auditLimiter   // bounds audit records produced by failed logins
+
 	mu          sync.RWMutex
 	memAlerts   []storage.AlertRecord
 	memEvents   []storage.EventRecord
@@ -65,15 +71,16 @@ func NewServer(addr string, repo storage.Repository, ctrl RuntimeController, aut
 	}
 
 	mux := http.NewServeMux()
-	// Read-only telemetry endpoints
+	// Only a minimal liveness probe is public. Everything else needs the Bearer token:
+	// events, alerts, audit logs and policies reveal what the host runs and what is monitored.
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
-	mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
-	mux.HandleFunc("GET /api/v1/alerts", s.handleGetAlerts)
-	mux.HandleFunc("GET /api/v1/events", s.handleGetEvents)
-	mux.HandleFunc("GET /api/v1/audit", s.handleGetAudit)
-	mux.HandleFunc("GET /api/v1/policies", s.handleGetPolicies)
+	mux.HandleFunc("GET /api/v1/overview", s.requireBearerAuth(s.handleOverview))
+	mux.HandleFunc("GET /api/v1/alerts", s.requireBearerAuth(s.handleGetAlerts))
+	mux.HandleFunc("GET /api/v1/events", s.requireBearerAuth(s.handleGetEvents))
+	mux.HandleFunc("GET /api/v1/audit", s.requireBearerAuth(s.handleGetAudit))
+	mux.HandleFunc("GET /api/v1/policies", s.requireBearerAuth(s.handleGetPolicies))
 
-	// State-changing control endpoints protected by Bearer token authentication
+	// State-changing control endpoints
 	mux.HandleFunc("POST /api/v1/alerts/{id}/ack", s.requireBearerAuth(s.handleAckAlert))
 	mux.HandleFunc("POST /api/v1/mode", s.requireBearerAuth(s.handleSetMode))
 	mux.HandleFunc("POST /api/v1/policies/protect-path", s.requireBearerAuth(s.handleProtectPath))
@@ -81,23 +88,83 @@ func NewServer(addr string, repo storage.Repository, ctrl RuntimeController, aut
 	mux.HandleFunc("POST /api/v1/quarantine/release", s.requireBearerAuth(s.handleReleasePID))
 
 	subFS, _ := fs.Sub(webAssets, "web")
-	fileServer := http.FileServer(http.FS(subFS))
-	mux.Handle("GET /", s.withSecurityHeaders(fileServer))
+	mux.Handle("GET /", http.FileServer(http.FS(subFS)))
+
+	s.allowedHosts = map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true}
+	if h, _, err := net.SplitHostPort(addr); err == nil && h != "" && h != "0.0.0.0" && h != "::" {
+		s.allowedHosts[strings.ToLower(strings.Trim(h, "[]"))] = true
+	}
+	s.authLimiter = newAuditLimiter(10, time.Minute)
 
 	s.httpServer = &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           s.guard(mux),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		MaxHeaderBytes:    16 * 1024,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 	return s
 }
 
+// AllowHosts adds extra Host header values (e.g. a reverse-proxy name) to the allow-list.
+func (s *Server) AllowHosts(hosts ...string) {
+	for _, h := range hosts {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h != "" {
+			s.allowedHosts[h] = true
+		}
+	}
+}
+
+// guard wraps every request: Host allow-list (DNS-rebinding defence), same-origin check for
+// state-changing methods, and security headers on ALL responses (API and static files).
+func (s *Server) guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := strings.ToLower(r.Host)
+		if h, _, err := net.SplitHostPort(r.Host); err == nil {
+			host = strings.ToLower(strings.Trim(h, "[]"))
+		} else {
+			host = strings.Trim(host, "[]")
+		}
+		if !s.allowedHosts[host] {
+			http.Error(w, "forbidden: unexpected Host header", http.StatusForbidden)
+			return
+		}
+
+		hd := w.Header()
+		hd.Set("X-Content-Type-Options", "nosniff")
+		hd.Set("X-Frame-Options", "DENY")
+		hd.Set("Referrer-Policy", "no-referrer")
+		hd.Set("Cross-Origin-Resource-Policy", "same-origin")
+		hd.Set("Content-Security-Policy",
+			"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
+				"img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			hd.Set("Cache-Control", "no-store")
+		}
+
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if origin := r.Header.Get("Origin"); origin != "" {
+				u, err := url.Parse(origin)
+				if err != nil || !strings.EqualFold(u.Host, r.Host) {
+					http.Error(w, "forbidden: cross-origin request", http.StatusForbidden)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) requireBearerAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Fail CLOSED: an empty token must never mean "no authentication".
 		if s.authToken == "" {
-			next(w, r)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"error": "server misconfigured: no API token is set",
+			})
 			return
 		}
 
@@ -113,7 +180,9 @@ func (s *Server) requireBearerAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 
 		provided := strings.TrimSpace(strings.TrimPrefix(authHeader, prefix))
-		if subtle.ConstantTimeCompare([]byte(provided), []byte(s.authToken)) != 1 {
+		// Compare fixed-length digests so the token length is not leaked by the comparison.
+		a, b := sha256.Sum256([]byte(provided)), sha256.Sum256([]byte(s.authToken))
+		if subtle.ConstantTimeCompare(a[:], b[:]) != 1 {
 			s.recordUnauthorized(r, "invalid_bearer_token")
 			w.Header().Set("WWW-Authenticate", `Bearer realm="KernelShield"`)
 			writeJSON(w, http.StatusUnauthorized, map[string]string{
@@ -126,7 +195,39 @@ func (s *Server) requireBearerAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// auditLimiter caps how many failed-login records an unauthenticated client can create,
+// so it cannot flood the audit table or the in-memory ring.
+type auditLimiter struct {
+	mu      sync.Mutex
+	max     int
+	window  time.Duration
+	start   time.Time
+	count   int
+	dropped atomic.Int64
+}
+
+func newAuditLimiter(max int, window time.Duration) *auditLimiter {
+	return &auditLimiter{max: max, window: window}
+}
+
+func (l *auditLimiter) allow(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Sub(l.start) >= l.window {
+		l.start, l.count = now, 0
+	}
+	if l.count >= l.max {
+		l.dropped.Add(1)
+		return false
+	}
+	l.count++
+	return true
+}
+
 func (s *Server) recordUnauthorized(r *http.Request, reason string) {
+	if !s.authLimiter.allow(time.Now()) {
+		return
+	}
 	details := map[string]any{
 		"path":        r.URL.Path,
 		"remote_addr": r.RemoteAddr,
@@ -226,28 +327,17 @@ func (s *Server) PushLiveAudit(actor, action, targetType, targetID, outcome stri
 	s.mu.Unlock()
 }
 
-func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		next.ServeHTTP(w, r)
-	})
-}
-
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+// handleHealth is public and deliberately minimal: no host name, mode or DB details.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":        "ok",
-		"host_id":       s.ctrl.HostID(),
-		"mode":          s.ctrl.CurrentMode(),
-		"db_connected":  s.repo != nil,
-		"auth_required": s.authToken != "",
+		"auth_required": true,
 		"timestamp":     time.Now().UTC(),
 	})
 }

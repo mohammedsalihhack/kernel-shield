@@ -1,0 +1,7 @@
+[Unit]
+Description=KernelShield database retention (prune old events/alerts)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/kernelshield-prune

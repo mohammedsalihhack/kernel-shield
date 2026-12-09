@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/salih/kernel-shield/internal/policy"
@@ -46,53 +47,150 @@ func (m *mockController) ProtectedPaths() []string          { return []string{"/
 func (m *mockController) BlockedExecs() []string            { return []string{"ks_blocked_bin"} }
 func (m *mockController) ContainedPIDs() []ContainedPIDInfo { return nil }
 
-func TestAPIBearerAuthAndPolicyGuardrails(t *testing.T) {
-	const testToken = "ks-unit-test-token-123"
-	ctrl := newMockController()
-	srv := NewServer("127.0.0.1:0", nil, ctrl, testToken)
+const testToken = "ks-unit-test-token-123"
 
-	// 1. GET /api/v1/overview works without token
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+func do(srv *Server, method, path, body, token, host string, hdr map[string]string) *httptest.ResponseRecorder {
+	var rd *bytes.Buffer
+	if body != "" {
+		rd = bytes.NewBufferString(body)
+	} else {
+		rd = bytes.NewBuffer(nil)
+	}
+	req := httptest.NewRequest(method, path, rd)
+	if host == "" {
+		host = "127.0.0.1:8080"
+	}
+	req.Host = host
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestAllReadEndpointsRequireAuth(t *testing.T) {
+	srv := NewServer("127.0.0.1:8080", nil, newMockController(), testToken)
+	for _, p := range []string{"/api/v1/overview", "/api/v1/alerts", "/api/v1/events", "/api/v1/audit", "/api/v1/policies"} {
+		if rec := do(srv, http.MethodGet, p, "", "", "", nil); rec.Code != http.StatusUnauthorized {
+			t.Errorf("GET %s without token = %d, want 401", p, rec.Code)
+		}
+		if rec := do(srv, http.MethodGet, p, "", "wrong", "", nil); rec.Code != http.StatusUnauthorized {
+			t.Errorf("GET %s wrong token = %d, want 401", p, rec.Code)
+		}
+		if rec := do(srv, http.MethodGet, p, "", testToken, "", nil); rec.Code != http.StatusOK {
+			t.Errorf("GET %s valid token = %d, want 200", p, rec.Code)
+		}
+	}
+}
+
+func TestHealthIsPublicAndMinimal(t *testing.T) {
+	srv := NewServer("127.0.0.1:8080", nil, newMockController(), testToken)
+	rec := do(srv, http.MethodGet, "/api/v1/health", "", "", "", nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("overview status = %d, want 200", rec.Code)
+		t.Fatalf("health = %d", rec.Code)
 	}
-
-	// 2. POST /api/v1/mode without Bearer token must return 401 Unauthorized
-	unauthReq := httptest.NewRequest(http.MethodPost, "/api/v1/mode", bytes.NewBufferString(`{"mode":"enforce"}`))
-	unauthRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(unauthRec, unauthReq)
-	if unauthRec.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated POST status = %d, want 401", unauthRec.Code)
+	var m map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &m)
+	for _, leak := range []string{"host_id", "mode", "db_connected", "kernel_version"} {
+		if _, ok := m[leak]; ok {
+			t.Errorf("public health leaks %q", leak)
+		}
 	}
+}
 
-	// 3. POST /api/v1/mode with wrong Bearer token must return 401 Unauthorized
-	wrongReq := httptest.NewRequest(http.MethodPost, "/api/v1/mode", bytes.NewBufferString(`{"mode":"enforce"}`))
-	wrongReq.Header.Set("Authorization", "Bearer wrong-token")
-	wrongRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(wrongRec, wrongReq)
-	if wrongRec.Code != http.StatusUnauthorized {
-		t.Fatalf("wrong-token POST status = %d, want 401", wrongRec.Code)
+func TestEmptyTokenFailsClosed(t *testing.T) {
+	srv := NewServer("127.0.0.1:8080", nil, newMockController(), "")
+	if rec := do(srv, http.MethodPost, "/api/v1/mode", `{"mode":"enforce"}`, "", "", nil); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST with empty server token = %d, want 503 (must not fail open)", rec.Code)
 	}
-
-	// 4. POST /api/v1/mode with valid Bearer token succeeds (200 OK)
-	authReq := httptest.NewRequest(http.MethodPost, "/api/v1/mode", bytes.NewBufferString(`{"mode":"enforce"}`))
-	authReq.Header.Set("Authorization", "Bearer "+testToken)
-	authRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(authRec, authReq)
-	if authRec.Code != http.StatusOK || ctrl.CurrentMode() != policy.ModeEnforce {
-		t.Fatalf("authenticated mode switch failed: code=%d mode=%s", authRec.Code, ctrl.CurrentMode())
+	if rec := do(srv, http.MethodGet, "/api/v1/alerts", "", "", "", nil); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET with empty server token = %d, want 503", rec.Code)
 	}
+}
 
-	// 5. POST /api/v1/policies/block-exec with critical binary "bash" must be rejected (400)
-	guardReq := httptest.NewRequest(http.MethodPost, "/api/v1/policies/block-exec", bytes.NewBufferString(`{"name":"bash"}`))
-	guardReq.Header.Set("Authorization", "Bearer "+testToken)
-	guardRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(guardRec, guardReq)
-	if guardRec.Code != http.StatusBadRequest {
+func TestHostHeaderAndOriginGuards(t *testing.T) {
+	srv := NewServer("127.0.0.1:8080", nil, newMockController(), testToken)
+	if rec := do(srv, http.MethodGet, "/api/v1/alerts", "", testToken, "evil.example.com", nil); rec.Code != http.StatusForbidden {
+		t.Errorf("rebinding Host = %d, want 403", rec.Code)
+	}
+	if rec := do(srv, http.MethodPost, "/api/v1/mode", `{"mode":"observe"}`, testToken, "", map[string]string{"Origin": "http://evil.example.com"}); rec.Code != http.StatusForbidden {
+		t.Errorf("cross-origin POST = %d, want 403", rec.Code)
+	}
+	if rec := do(srv, http.MethodPost, "/api/v1/mode", `{"mode":"observe"}`, testToken, "", map[string]string{"Origin": "http://127.0.0.1:8080"}); rec.Code != http.StatusOK {
+		t.Errorf("same-origin POST = %d, want 200", rec.Code)
+	}
+	srv.AllowHosts("ks.internal")
+	if rec := do(srv, http.MethodGet, "/api/v1/alerts", "", testToken, "ks.internal", nil); rec.Code != http.StatusOK {
+		t.Errorf("explicitly allowed Host = %d, want 200", rec.Code)
+	}
+}
+
+func TestSecurityHeadersAndStaticUI(t *testing.T) {
+	srv := NewServer("127.0.0.1:8080", nil, newMockController(), testToken)
+	for _, p := range []string{"/", "/api/v1/health"} {
+		rec := do(srv, http.MethodGet, p, "", "", "", nil)
+		csp := rec.Header().Get("Content-Security-Policy")
+		if !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "script-src 'self' 'unsafe-inline'") {
+			t.Errorf("%s CSP = %q", p, csp)
+		}
+		if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("X-Frame-Options") != "DENY" {
+			t.Errorf("%s missing hardening headers", p)
+		}
+	}
+	if rec := do(srv, http.MethodGet, "/api/v1/health", "", "", "", nil); rec.Header().Get("Cache-Control") != "no-store" {
+		t.Error("API responses must be Cache-Control: no-store")
+	}
+	idx := do(srv, http.MethodGet, "/", "", "", "", nil).Body.String()
+	// CSP forbids inline scripts, so index.html must not contain any.
+	for _, line := range strings.Split(idx, "\n") {
+		l := strings.TrimSpace(line)
+		if strings.HasPrefix(l, "<script>") || (strings.HasPrefix(l, "<script") && !strings.Contains(l, "src=")) {
+			t.Fatalf("inline <script> found in index.html (blocked by CSP): %q", l)
+		}
+	}
+	if !strings.Contains(idx, `src="/app.js"`) {
+		t.Fatal("index.html must load /app.js")
+	}
+}
+
+func TestFailedAuthAuditIsRateLimited(t *testing.T) {
+	srv := NewServer("127.0.0.1:8080", nil, newMockController(), testToken)
+	for i := 0; i < 200; i++ {
+		do(srv, http.MethodGet, "/api/v1/alerts", "", "bad", "", nil)
+	}
+	srv.mu.RLock()
+	n := len(srv.memAudits)
+	srv.mu.RUnlock()
+	if n > 10 {
+		t.Fatalf("failed logins produced %d audit records, want <= 10 per minute", n)
+	}
+	if srv.authLimiter.dropped.Load() == 0 {
+		t.Fatal("limiter should have dropped excess records")
+	}
+}
+
+func TestAPIBearerAuthAndPolicyGuardrails(t *testing.T) {
+	ctrl := newMockController()
+	srv := NewServer("127.0.0.1:8080", nil, ctrl, testToken)
+
+	if rec := do(srv, http.MethodPost, "/api/v1/mode", `{"mode":"enforce"}`, "", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST = %d, want 401", rec.Code)
+	}
+	if rec := do(srv, http.MethodPost, "/api/v1/mode", `{"mode":"enforce"}`, "wrong-token", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong-token POST = %d, want 401", rec.Code)
+	}
+	rec := do(srv, http.MethodPost, "/api/v1/mode", `{"mode":"enforce"}`, testToken, "", nil)
+	if rec.Code != http.StatusOK || ctrl.CurrentMode() != policy.ModeEnforce {
+		t.Fatalf("authenticated mode switch failed: code=%d mode=%s", rec.Code, ctrl.CurrentMode())
+	}
+	rec = do(srv, http.MethodPost, "/api/v1/policies/block-exec", `{"name":"bash"}`, testToken, "", nil)
+	if rec.Code != http.StatusBadRequest {
 		var resp map[string]any
-		_ = json.Unmarshal(guardRec.Body.Bytes(), &resp)
-		t.Fatalf("expected 400 rejecting 'bash', got %d (%s)", guardRec.Code, fmt.Sprint(resp))
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		t.Fatalf("expected 400 rejecting 'bash', got %d (%s)", rec.Code, fmt.Sprint(resp))
 	}
 }

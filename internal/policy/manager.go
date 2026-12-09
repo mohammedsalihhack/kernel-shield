@@ -109,6 +109,9 @@ func (m *Manager) ValidatePolicy(p Policy) error {
 		return err
 	}
 	if p.Module == "filesystem" {
+		if !filepath.IsAbs(p.Scope) || strings.ContainsRune(p.Scope, 0) {
+			return fmt.Errorf("protected path must be an absolute path without NUL bytes")
+		}
 		clean := filepath.Clean(p.Scope)
 		if clean == "/" || clean == "/etc" || clean == "/home" {
 			return fmt.Errorf("refusing overly broad protected scope %q", clean)
@@ -301,9 +304,23 @@ func (m *Manager) ListQuarantinedPIDs() map[uint32]string {
 }
 
 func EnsureDefaultTestSandbox() (string, error) {
-	dir := "/tmp/ks_protected"
+	return ensureSandboxDir("/tmp/ks_protected", 0)
+}
+
+func ensureSandboxDir(dir string, owner uint32) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
+	}
+	// /tmp is world-writable: refuse a pre-created symlink, a directory owned by someone else,
+	// or a group/world-writable one (otherwise a local user could make us "protect" a target
+	// of their choosing).
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 || !ok || st.Uid != owner || fi.Mode().Perm()&0o022 != 0 {
+		return "", fmt.Errorf("%s exists but is not an expected-owner, non-writable directory (possible tampering)", dir)
 	}
 	return dir, nil
 }

@@ -1,0 +1,40 @@
+#!/bin/bash
+# Best-effort: make sure the local PostgreSQL cluster that holds the KernelShield database is running.
+# Why: on some systems (seen on Kali) postgresql.service can be "active" while the cluster itself
+# was never started at boot, which left the agent running without persistence.
+# Never fails the boot: every problem is logged (with the real error text) and ignored.
+# A cluster unit that the administrator MASKED is respected: we do not override it.
+log() { echo "[kernelshield-ensure-db] $*"; }
+
+cluster_line="$(pg_lsclusters --no-header 2>/dev/null | awk '$3 == 5432 {print $1, $2, $4; exit}')"
+if [ -z "$cluster_line" ]; then
+    command -v pg_lsclusters >/dev/null 2>&1 || log "pg_lsclusters not found (remote or non-Debian PostgreSQL?) - nothing to do"
+    exit 0
+fi
+read -r ver name status <<<"$cluster_line"
+[ "$status" = "down" ] || exit 0
+
+log "PostgreSQL cluster $ver/$name is down - starting it"
+started=0
+if out="$(pg_ctlcluster "$ver" "$name" start 2>&1)"; then
+    started=1
+else
+    log "pg_ctlcluster start failed: ${out:-<no output>}"
+    if command -v systemctl >/dev/null 2>&1; then
+        if out="$(systemctl start "postgresql@${ver}-${name}.service" 2>&1)"; then
+            started=1
+        else
+            log "systemctl start postgresql@${ver}-${name} failed: ${out:-<no output>}"
+        fi
+    fi
+fi
+if [ "$started" -ne 1 ]; then
+    log "could not start $ver/$name (see: journalctl -u 'postgresql*')"
+    exit 0
+fi
+for _ in $(seq 1 20); do
+    pg_isready -q -h 127.0.0.1 -p 5432 && { log "$ver/$name is accepting connections"; exit 0; }
+    sleep 1
+done
+log "$ver/$name started but is not ready yet"
+exit 0

@@ -1,0 +1,11 @@
+#!/bin/bash
+# Show or rotate the API token (root only). The token file is root-only on purpose.
+ENV_FILE=/etc/kernelshield/kernelshield.env
+[ "$(id -u)" -eq 0 ] || { echo "Run as root: sudo kernelshield-token [--rotate]" >&2; exit 1; }
+if [ "${1:-}" = "--rotate" ]; then
+    T="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    sed -i "s/^KS_API_TOKEN=.*/KS_API_TOKEN=$T/" "$ENV_FILE" && chmod 0600 "$ENV_FILE"
+    systemctl restart kernelshield && echo "Token rotated and agent restarted." >&2
+fi
+grep '^KS_API_TOKEN=' "$ENV_FILE" | cut -d= -f2-
+echo "Paste it in the dashboard token box (top bar). It is stored in your browser; use a private window on shared PCs." >&2

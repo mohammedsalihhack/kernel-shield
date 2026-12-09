@@ -231,7 +231,7 @@ def main() -> int:
         # 8. Verify Alerts Persisted in Live REST API
         time.sleep(1.5)
         log_info("8. Verifying generated alerts in REST API /api/v1/alerts...")
-        _, al_resp = api_request("GET", "/api/v1/alerts")
+        _, al_resp = api_request("GET", "/api/v1/alerts", token=token)
         recent_rules = {a["rule_id"] for a in al_resp.get("alerts", [])[:25]}
         expected = {"CORR-001", "LSM-001", "CORR-003", "SYS-002"}
         if modules.get("xdp"):

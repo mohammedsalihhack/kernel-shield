@@ -76,21 +76,31 @@ func (d *ProcessDetector) Evaluate(ev schema.SecurityEvent) []schema.Alert {
 	if strings.HasPrefix(ev.Executable, "/tmp/") ||
 		strings.HasPrefix(ev.Executable, "/dev/shm/") ||
 		strings.HasPrefix(ev.Executable, "/var/tmp/") {
+		sev, note := "high", ""
+		if ev.UID >= 1000 && IsBuildToolchain(ev.ParentName) {
+			sev, note = "low", fmt.Sprintf(" (spawned by build tool %q)", ev.ParentName)
+		}
 		alerts = append(alerts, schema.Alert{
 			RuleID:      "PROC-002",
 			RuleName:    "Execution From Temporary Directory",
-			Severity:    "high",
-			Description: fmt.Sprintf("Process %q (PID=%d, UID=%d) executed binary from temp path %q", ev.ProcessName, ev.PID, ev.UID, ev.Executable),
+			Severity:    sev,
+			Description: fmt.Sprintf("Process %q (PID=%d, UID=%d) executed binary from temp path %q%s", ev.ProcessName, ev.PID, ev.UID, ev.Executable, note),
 			Event:       ev,
 		})
 	}
 
 	// Rule 3: Privilege escalation tool invoked by non-root user
 	if d.privEscBinaries[ev.ProcessName] && ev.UID != 0 {
+		// A human typing sudo in a shell is routine (low). sudo/su/pkexec started by anything else
+		// (a script interpreter, a server, a GUI app, cron) deserves attention (medium).
+		sev := "medium"
+		if ev.UID >= 1000 && (d.shells[ev.ParentName] || isDesktopComponent(ev.ParentName)) {
+			sev = "low"
+		}
 		alerts = append(alerts, schema.Alert{
 			RuleID:      "PROC-003",
 			RuleName:    "Privilege Escalation Utility Executed",
-			Severity:    "medium",
+			Severity:    sev,
 			Description: fmt.Sprintf("Non-root UID=%d executed %q (PID=%d, Parent=%q)", ev.UID, ev.ProcessName, ev.PID, ev.ParentName),
 			Event:       ev,
 		})
@@ -108,4 +118,16 @@ func (d *ProcessDetector) Evaluate(ev schema.SecurityEvent) []schema.Alert {
 	}
 
 	return alerts
+}
+
+// isDesktopComponent matches well-known desktop-environment helpers that legitimately call
+// pkexec/sudo (power manager, settings daemons, polkit agents). Name-based, so it only lowers
+// severity to "low"; it never hides the event.
+func isDesktopComponent(name string) bool {
+	for _, pfx := range []string{"xfce4-", "gnome-", "kde", "plasma", "polkit", "lxqt-", "mate-", "cinnamon", "budgie-"} {
+		if strings.HasPrefix(name, pfx) {
+			return true
+		}
+	}
+	return false
 }
