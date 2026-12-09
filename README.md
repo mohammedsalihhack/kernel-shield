@@ -1,50 +1,54 @@
 # KernelShield
 
-**KernelShield** is a unified Linux kernel security observability, correlation, and enforcement agent built with **Go**, **eBPF (CO-RE)**, **PostgreSQL**, and an **embedded React 18 SOC Dashboard**.
+**KernelShield** is a Linux kernel security observability, correlation and (optional) enforcement agent built with **Go**, **eBPF (CO-RE)**, **PostgreSQL** and an embedded **React** dashboard.
 
-## Core Security Modules
+> **Status: hardened prototype.** Observe mode is tested on one real machine (Kali, kernel 7.1.5). **Enforce mode, BPF-LSM blocking and XDP filtering have not been tested.** Read [`docs/limitations.md`](docs/limitations.md) and [`docs/test-results.md`](docs/test-results.md) before relying on it.
 
-1. **Process & Network Monitor (`execmon`, `netmon`)** — Tracks process executions and outbound network connections via eBPF tracepoints and correlates reverse-shell kill chains (`CORR-001`) and dropper chains (`CORR-002`).
-2. **Filesystem & Ransomware Quarantine (`fsmon`)** — Detects rapid multi-directory file modification bursts and encryption-extension renames (`CORR-003`), automatically blocking writes in-kernel and freezing offending PIDs (`SIGSTOP`).
-3. **XDP DDoS & Protocol Filter (`xdpfilter`)** — Drops denylisted IPs, disallowed protocols (`XDP-003`), and packet floods (`XDP-002`) at the NIC driver layer.
-4. **BPF LSM Synchronous Enforcement (`lsmguard`)** — Synchronously blocks unauthorized writes to protected directories and execution of blocked binaries with `-EPERM` (`LSM-001`), backed by safety guardrails for critical system paths and binaries.
-5. **PSI CrashGuard (`guard`)** — Monitors kernel Pressure Stall Information (`/proc/pressure`) and per-process resource spikes (`SYS-001`, `SYS-002`) to proactively freeze runaway processes before system lockup.
+## Modules and their maturity
 
-## Key Features
+| Module | What it does | Maturity |
+|---|---|---|
+| Process & network monitor (`execmon`, `netmon`) | Process executions and outbound connections via eBPF tracepoints; correlates reverse-shell (`CORR-001`) and dropper (`CORR-002`) chains | **Tested on real hardware** (Observe) |
+| Filesystem monitor (`fsmon`) | Detects ransomware-like behaviour in user-data locations: file bursts, encryption-extension renames, `CORR-003` | **Detection tested on real hardware** (simulation + desktop soak). Automatic blocking/freezing in Enforce mode: **untested** |
+| BPF LSM guard (`lsmguard`) | Synchronous `-EPERM` for protected paths / blocked binaries | Program **loads** on real hardware; **blocking untested** |
+| XDP filter (`xdpfilter`) | IP deny list, protocol filter, per-source rate limit | **Disabled by default, untested** |
+| Resource guard (`guard`) | PSI and per-process CPU/memory alerts (`SYS-001/002`); optional `SIGSTOP` in Enforce | Alerts observed; **freeze unit-tested only** |
 
-- **Single Embedded Binary:** eBPF bytecode, SQL migrations, and React 18 SOC UI bundled into one Go binary (`http://127.0.0.1:8080`).
-- **Live Policy Modes:** Switch dynamically between `OBSERVE`, `ALERT`, and `ENFORCE` without restarting the daemon.
-- **API Security:** Constant-time Bearer token authentication (`KS_API_TOKEN`) protecting all state-changing `POST` endpoints.
-- **Persistence & Audit Trail:** PostgreSQL storage for events, alerts, policies, module health, and admin audit logs (with graceful in-memory fallback).
-- **Desktop Integration:** `systemd` background service, `libnotify` desktop popup alerts for critical threats, and a Linux Applications Menu launcher.
+## Key features
 
-## Quick Installation (`.deb` Package)
+* **Policy modes:** `observe` (default), `alert`, `enforce`. Nothing is blocked in Observe.
+* **API security:** every route except `/api/v1/health` needs `Authorization: Bearer <token>` (constant-time compare, fail-closed), Host/Origin checks, CSP and security headers. Single shared token, no TLS, loopback only.
+* **Persistence & audit:** PostgreSQL with an **append-only** audit table for the application role. If the database is down the agent runs memory-only, then restarts itself when it returns; `kernelshield-db.service` starts a stopped local cluster before the agent (tested by restarting the unit; a real boot where the cluster fails to start has not been re-tested).
+* **Operations:** `kernelshield-doctor` (preflight with fixes), `kernelshield-token`, `kernelshield-setup`, daily retention timer, systemd unit with a built-in default for every setting.
+* **Single binary:** eBPF objects, SQL migrations and the UI are embedded (`http://127.0.0.1:8080`).
 
-Build or download the standalone Debian package (`kernelshield_1.0.0_amd64.deb`) on Linux 5.8+ (BTF & BPF LSM enabled):
+## Install (`.deb`)
 
-```bash
-./scripts/build_deb.sh
-sudo apt install -y ./dist/kernelshield_1.0.0_amd64.deb
-```
-
-Retrieve your generated API Bearer token:
+Requirements: Linux ≥ 5.8 with BTF; BPF LSM needs `lsm=…,bpf` on the kernel command line (the doctor prints the exact line). Tested on Kali 7.1.5 (**not** yet on Ubuntu 24.04).
 
 ```bash
-sudo grep KS_API_TOKEN /etc/kernelshield/kernelshield.env
+./scripts/build_deb.sh                       # runs vet + race tests, builds a static PIE binary
+sudo apt install -y ./dist/kernelshield_1.1.8_amd64.deb
+sudo kernelshield-doctor                     # read the FAIL/WARN lines first
+sudo kernelshield-token                      # API token for the dashboard
 ```
+Open `http://127.0.0.1:8080/`, paste the token in the top bar. Keep **Observe** mode for several days before considering Enforce.
 
-Open the SOC Console at `http://127.0.0.1:8080/`.
-
-## Verification & Testing
-
-Run Go unit tests across all packages:
+## Verify
 
 ```bash
-go test ./...
+go vet ./... && go test -race -count=1 ./...     # unit tests (no root needed)
+sudo kernelshield-doctor                          # kernel/DB/service posture
+bash scripts/db_failure_test.sh                   # database-failure test (needs PostgreSQL on 5432)
 ```
+`scripts/verify_all.sh` and `scripts/live_redteam_test.py` are **not verified** against the current version; run them only in a disposable VM.
 
-Run the 17-point live red-team verification suite against the active `systemd` service:
+## Documentation
 
-```bash
-sudo python3 scripts/live_redteam_test.py
-```
+* [`docs/test-results.md`](docs/test-results.md) – what was tested, where, with what result (and what was **not**)
+* [`docs/limitations.md`](docs/limitations.md) – known weaknesses
+* [`docs/security-audit.md`](docs/security-audit.md) – audit findings and fixes
+
+## Safety
+
+Use a disposable VM with snapshots for anything disruptive. Never aim attack traffic at systems you do not own.

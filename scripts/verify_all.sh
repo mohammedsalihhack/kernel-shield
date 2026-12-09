@@ -4,7 +4,9 @@ set -uo pipefail
 # KernelShield Automated End-to-End Verification Suite (All 5 Modules + Auth + API + DB)
 API_URL="http://127.0.0.1:8080"
 API_TOKEN="ks-e2e-verify-token-99"
-DB_DSN="postgres://kernelshield_app:ks_local_dev_pass@127.0.0.1:5432/kernelshield?sslmode=disable"
+# The package generates a random DB password (KS_DB_DSN in /etc/kernelshield/kernelshield.env).
+# Export KS_DB_DSN yourself, or let this script read it with sudo.
+DB_DSN="${KS_DB_DSN:-$(sudo sed -n 's/^KS_DB_DSN=//p' /etc/kernelshield/kernelshield.env 2>/dev/null)}"
 AGENT_BIN="$HOME/kernel-shield/bin/agent"
 AGENT_LOG="/tmp/ks_verify_agent.log"
 AGENT_PID=""
