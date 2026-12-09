@@ -4,7 +4,7 @@
 set -euo pipefail
 
 PKG_NAME="kernelshield"
-PKG_VER="${PKG_VER:-1.1.8}"
+PKG_VER="${PKG_VER:-1.1.9}"
 PKG_ARCH="amd64"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$REPO_ROOT/dist"
@@ -52,13 +52,14 @@ Architecture: $PKG_ARCH
 Depends: systemd, util-linux
 Recommends: postgresql, libnotify-bin, iproute2
 Suggests: ethtool, curl
-Maintainer: ${MAINTAINER:-Mohammed Salih <salih@kernelshield.local>}
+Maintainer: ${MAINTAINER:-Mohammed Salih <mohammedsalihhack@users.noreply.github.com>}
 Description: KernelShield eBPF security observability and enforcement agent
  eBPF tracepoints, BPF LSM enforcement, XDP packet filtering, ransomware-behaviour
  detection, PSI resource guard, PostgreSQL persistence and a local web console.
  Observe mode by default. Run "sudo kernelshield-doctor" after installation.
 CTL
 mkdir -p "$STAGE/usr/share/doc/kernelshield"
+cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/THIRD_PARTY_LICENSES.md" "$STAGE/usr/share/doc/kernelshield/"
 gzip -9n -c > "$STAGE/usr/share/doc/kernelshield/changelog.Debian.gz" <<CL
 kernelshield ($PKG_VER) unstable; urgency=medium
 
@@ -66,8 +67,9 @@ kernelshield ($PKG_VER) unstable; urgency=medium
   * Agent: no hard-coded DB password, no root mkdir on protect-path, audit errors logged.
   * CrashGuard: sustained window, executable-path-verified allow-list, pidfd signalling.
   * Build: static PIE binary. Packaging: see packaging/ and docs.
+  * License: Apache-2.0 (eBPF programs: Dual BSD/GPL). LICENSE, NOTICE and third-party licenses installed.
 
- -- Mohammed Salih <salih@kernelshield.local>  $(date -R)
+ -- ${MAINTAINER:-Mohammed Salih <mohammedsalihhack@users.noreply.github.com>}  $(date -R)
 CL
 chmod 0755 "$STAGE"/DEBIAN/{postinst,prerm,postrm} "$STAGE"/usr/sbin/* "$STAGE"/usr/bin/*
 find "$STAGE" -type d -exec chmod 0755 {} +

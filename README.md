@@ -49,6 +49,10 @@ bash scripts/db_failure_test.sh                   # database-failure test (needs
 * [`docs/limitations.md`](docs/limitations.md) – known weaknesses
 * [`docs/security-audit.md`](docs/security-audit.md) – audit findings and fixes
 
+## License
+
+Apache License 2.0, see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). The eBPF C programs in `bpf/` declare the kernel license string `Dual BSD/GPL`, which the Linux kernel requires for GPL-only helpers. Third-party components: [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
+
 ## Safety
 
 Use a disposable VM with snapshots for anything disruptive. Never aim attack traffic at systems you do not own.

@@ -1,9 +1,29 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: kernelshield
-Upstream-Contact: Mohammed Salih <salih@kernelshield.local>
+Upstream-Contact: https://github.com/mohammedsalihhack/kernel-shield
+Source: https://github.com/mohammedsalihhack/kernel-shield
 
 Files: *
 Copyright: 2026 Mohammed Salih
-License: Proprietary
- All rights reserved. Replace this stanza with your chosen licence (MIT/Apache-2.0/GPL-2.0)
- before public distribution. NOTE: eBPF programs using GPL-only helpers must be GPL-compatible.
+License: Apache-2.0
+
+Files: bpf/*.bpf.c
+Copyright: 2026 Mohammed Salih
+License: Dual BSD/GPL
+ These eBPF programs declare the kernel license string "Dual BSD/GPL" (GPL-2.0 or BSD),
+ which the Linux kernel requires for programs that use GPL-only helpers.
+
+License: Apache-2.0
+ Licensed under the Apache License, Version 2.0 (the "License"); you may not use this
+ software except in compliance with the License. You may obtain a copy of the License at
+ .
+     http://www.apache.org/licenses/LICENSE-2.0
+ .
+ Unless required by applicable law or agreed to in writing, software distributed under the
+ License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
+ either express or implied. See the License for the specific language governing permissions
+ and limitations under the License.
+ .
+ On Debian systems the full text is in /usr/share/common-licenses/Apache-2.0 and in
+ /usr/share/doc/kernelshield/LICENSE. Third-party components and their licenses are listed in
+ /usr/share/doc/kernelshield/THIRD_PARTY_LICENSES.md.
