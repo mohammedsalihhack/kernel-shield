@@ -1,0 +1,5 @@
+KernelShield
+Copyright 2026 Mohammed Salih
+
+This product includes software developed by third parties; see THIRD_PARTY_LICENSES.md.
+The eBPF C programs in bpf/*.bpf.c declare the kernel license string "Dual BSD/GPL".
