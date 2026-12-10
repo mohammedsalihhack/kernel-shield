@@ -26,12 +26,13 @@ was executed. "Not tested" items are listed at the end on purpose.
 | RH-07 | `go test` binaries in `/tmp` are **not** critical (PROC-002/CORR-002 → low) | 1.1.3–1.1.8 | **Pass** (repeated) | Automatic check inside the updater: `CORR-002 critical = 0` (18–54 low alerts per run), repeated on every update. |
 | RH-08 | Harmless ransomware simulation (30 files renamed `*.locked` by one python3 process) | 1.1.3–1.1.8 | **Pass** (repeated) | FS-002 critical, FS-003 medium, CORR-003 critical (score 98). Alert text shows `[exe=python3.14]`. |
 | RH-09 | Resource guard false positive (`dpkg-deb` 100 % CPU, SYS-002 high) | 1.1.4 | **Found, fixed in 1.1.5** | CPU now needs 30 s sustained; build/compression tools allow-listed (only from system dirs). Not seen again since; **not stress-tested**. |
-| RH-10 | Reverse-shell port detection: `nc 127.0.0.1 4444` | 1.1.0 | **Pass** | NET-001 high + NET-002 high. **Not re-run after the NET-003 rework (1.1.4)**; NET-001/002 code unchanged. |
+| RH-10 | Reverse-shell port detection: `nc 127.0.0.1 4444` | 1.1.0, re-run on 1.1.8 (2026-12-10) | **Pass** (both runs) | NET-001 high + NET-002 high (`nc`, UID 1000, 127.0.0.1:4444). The second run is after the NET-003 rework. |
 | RH-11 | NET-003 no longer alerts on normal browsing | 1.1.4 | **Partial** | After 1.1.4 only a *low* NET-003 for 60 DNS connections at login was seen; no medium for HTTPS bursts. Short observation. |
 | RH-12 | Service starts after reboot | 1.1.4 | **Pass** | `systemctl is-active` = `active`; clean boot journal; DB persisted. |
 | RH-13 | Crash loop after reboot (`mkdir /tmp/ks_protected: read-only file system`; unset `KS_XDP_IFACE`) | 1.1.0–1.1.2 | **Found, fixed in 1.1.3** | Cause: `ProtectSystem=strict` made `/tmp` read-only. Fix: `ReadWritePaths`, built-in `Environment=` defaults, demo sandbox non-fatal. Confirmed by RH-12. |
 | RH-14 | PostgreSQL cluster not started at boot → agent ran memory-only ~23 h | 1.1.5 | **Found, fixed in 1.1.6/1.1.7** | `postgresql.service` finished but `postgresql@18-main` was not started (unit `enabled-runtime`). Root cause of that boot not fully explained. |
 | RH-15 | **Database failure test** (`scripts/db_failure_test.sh`) | 1.1.8 | **Pass 6/6** (2026-12-09) | A) agent starts with DB down → `db=disabled`; DB returns → `PostgreSQL is available again` → restart → `db(events=9778 … err=0)` within ~22 s. B) `kernelshield-db.service` found cluster `18/main` down and started it in ~3 s. |
+| RH-17 | **Reboot** with the 1.1.7+ boot units (`kernelshield-db.service`) | 1.1.8 (2026-12-10) | **Pass** | `systemctl is-active kernelshield` = `active`; `pg_lsclusters`: `18/main online`; first `[STATS]` 3 s after the agent started: `db(events=7872 alerts=519 audit=1706 err=0)` (no `db=disabled`). **Limit:** in this boot the cluster came up, but it is not known whether systemd or `kernelshield-ensure-db` started it; the earlier failure (cluster not started at boot) did not recur, so that case is still proven only by RH-15 B (restart of the unit). |
 | RH-16 | Install / upgrade / re-provision on PostgreSQL 18 | 1.1.0–1.1.8 | **Pass** | `kernelshield-setup` idempotent, random DB password, migrations 001+002. |
 
 ## B. Sandbox (SB) – automated
@@ -61,14 +62,14 @@ was executed. "Not tested" items are listed at the end on purpose.
 | NT-6 | `scripts/live_redteam_test.py` and `scripts/verify_all.sh` | Not run. `verify_all.sh` previously hard-coded the removed DB password; it now reads `KS_DB_DSN` but remains untested. |
 | NT-7 | Ubuntu 24.04 default kernel, Secure Boot **on**, other distributions | Only Kali 7.1.5 (Secure Boot state not recorded). |
 | NT-8 | Browser console / CSP violations on the dashboard (D-3) | Needs a browser check by the owner. |
-| NT-11 | **A real reboot with 1.1.7/1.1.8** (boot ordering of `kernelshield-db.service`) | RH-12 was run on 1.1.4. `kernelshield-db` was only exercised by restarting the unit (RH-15 B), not by a boot in which the cluster failed to start. |
+| NT-11 | A **boot in which the PostgreSQL cluster is not started by systemd** (the original failure) | RH-17 rebooted fine on 1.1.8, but the cluster started normally that time. `kernelshield-db` was exercised by restarting the unit (RH-15 B) with the wrapper masked, not by a real failing boot. |
 | NT-9 | Eight-hour or longer soak, memory growth, ring-buffer loss counters under load | Not measured. |
 | NT-10 | Review of `bpf/*.c` (verifier-safety, races, map limits) | Not reviewed. |
 
 ## D. Open verification items
 
 * D-1 Explain why `postgresql@18-main` was not started at the boot of 2026-12-07 10:31.
-* D-2 Re-run the reverse-shell test (RH-10) on the current version.
+* ~~D-2 Re-run the reverse-shell test~~ closed 2026-12-10 (RH-10 re-run on 1.1.8).
 * D-3 Open the dashboard with the token and confirm there are no CSP errors in the browser console.
 
 ## Reproduce
