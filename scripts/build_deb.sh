@@ -23,7 +23,7 @@ go vet ./...
 go test -race -count=1 ./...
 
 echo "[3/6] Building hardened static PIE agent..."
-CGO_ENABLED=0 GOOS=linux GOARCH="$PKG_ARCH" go build -trimpath -buildmode=pie \
+CGO_ENABLED=0 GOOS=linux GOARCH="$PKG_ARCH" go build -trimpath -buildmode=pie -buildvcs=false \
     -ldflags="-s -w -buildid=" -o "$STAGE/usr/bin/kernelshield-agent" ./cmd/agent
 
 echo "[4/6] Staging migrations, desktop entry, icon..."
